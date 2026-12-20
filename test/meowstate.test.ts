@@ -1,0 +1,337 @@
+import { env, SELF } from 'cloudflare:test';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+const MASTER_KEY = 'test-master-secret-key';
+
+function authHeaders(token = MASTER_KEY, extra: Record<string, string> = {}): HeadersInit {
+  return {
+    Authorization: `Bearer ${token}`,
+    ...extra,
+  };
+}
+
+declare module 'cloudflare:test' {
+  interface ProvidedEnv extends Env {
+    ADMIN_MASTER_KEY: string;
+    TEST_MIGRATION_SQL: string;
+  }
+}
+
+beforeAll(async () => {
+  // Strip SQL line comments before splitting statements so CREATE TABLE blocks aren't skipped
+  const cleanedSql = env.TEST_MIGRATION_SQL.replace(/--.*$/gm, '');
+  const statements = cleanedSql
+    .split(';')
+    .map((s: string) => s.trim())
+    .filter((s: string) => s.length > 0);
+
+  for (const sql of statements) {
+    await env.DB.prepare(sql).run();
+  }
+});
+
+describe('MeowState Serverless Config Sync', () => {
+  it('returns health status without authentication', async () => {
+    const res = await SELF.fetch('http://localhost/health');
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { status: string; service: string };
+    expect(body.status).toBe('ok');
+    expect(body.service).toBe('meowstate');
+  });
+
+  it('rejects unauthenticated requests to protected endpoints', async () => {
+    const res = await SELF.fetch('http://localhost/v1/configs/default');
+    expect(res.status).toBe(401);
+  });
+
+  describe('Scoped API Tokens & RBAC', () => {
+    it('creates, enforces scope/namespace ACL, lists, and revokes tokens', async () => {
+      // Create a read-only token scoped to "agent/*"
+      const createRes = await SELF.fetch('http://localhost/v1/tokens', {
+        method: 'POST',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          name: 'agent-reader',
+          scopes: ['read'],
+          namespaces: ['agent/*'],
+          expiresInSeconds: 3600,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as { id: string; token: string };
+      expect(created.token.startsWith('ms_live_')).toBe(true);
+
+      // Seed a config using master key in "agent-prod"
+      const seedRes = await SELF.fetch('http://localhost/v1/configs/agent-prod/settings', {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ value: { model: 'gemini-pro', temp: 0.2 } }),
+      });
+      expect(seedRes.status).toBe(201);
+
+      // Scoped token can read "agent-prod"
+      const okRead = await SELF.fetch('http://localhost/v1/configs/agent-prod/settings', {
+        headers: authHeaders(created.token),
+      });
+      expect(okRead.status).toBe(200);
+
+      // Scoped token cannot write to "agent-prod" (read-only)
+      const deniedWrite = await SELF.fetch('http://localhost/v1/configs/agent-prod/settings', {
+        method: 'PUT',
+        headers: authHeaders(created.token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ value: { hacked: true } }),
+      });
+      expect(deniedWrite.status).toBe(403);
+
+      // Scoped token cannot read unrelated namespace "billing"
+      const deniedNs = await SELF.fetch('http://localhost/v1/configs/billing', {
+        headers: authHeaders(created.token),
+      });
+      expect(deniedNs.status).toBe(403);
+
+      // Revoke token
+      const revokeRes = await SELF.fetch(`http://localhost/v1/tokens/${created.id}`, {
+        method: 'DELETE',
+        headers: authHeaders(MASTER_KEY),
+      });
+      expect(revokeRes.status).toBe(200);
+
+      // Revoked token is immediately rejected
+      const afterRevoke = await SELF.fetch('http://localhost/v1/configs/agent-prod/settings', {
+        headers: authHeaders(created.token),
+      });
+      expect(afterRevoke.status).toBe(401);
+    });
+  });
+
+  describe('JSON Configs, Nested Keys, Versioning, ETag & Rollback', () => {
+    it('supports nested keys, inline vs R2 spillover, optimistic locking, 304 ETag, and rollback', async () => {
+      const keyPath = 'http://localhost/v1/configs/app-prod/services/api/config.json';
+
+      // v1 (small -> inline D1)
+      const put1 = await SELF.fetch(keyPath, {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          value: { retries: 3, timeoutMs: 5000 },
+          message: 'initial config',
+        }),
+      });
+      expect(put1.status).toBe(201);
+      const v1 = (await put1.json()) as { version: number; etag: string; storageType: string };
+      expect(v1.version).toBe(1);
+      expect(v1.storageType).toBe('inline');
+
+      // Conditional GET -> 304 Not Modified
+      const notMod = await SELF.fetch(keyPath, {
+        headers: authHeaders(MASTER_KEY, { 'If-None-Match': v1.etag }),
+      });
+      expect(notMod.status).toBe(304);
+
+      // Conflict when expectedVersion is stale
+      const conflict = await SELF.fetch(keyPath, {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          value: { retries: 5 },
+          expectedVersion: 0,
+        }),
+      });
+      expect(conflict.status).toBe(409);
+
+      // v2 (larger than 128-byte test threshold -> spills over to R2 automatically)
+      const largePayload = {
+        retries: 10,
+        endpoints: Array.from({ length: 10 }, (_, i) => `https://edge-${i}.meowstate.dev/api`),
+      };
+      const put2 = await SELF.fetch(keyPath, {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, {
+          'Content-Type': 'application/json',
+          'If-Match': v1.etag,
+        }),
+        body: JSON.stringify({
+          value: largePayload,
+          message: 'scale out endpoints',
+        }),
+      });
+      expect(put2.status).toBe(200);
+      const v2 = (await put2.json()) as { version: number; storageType: string };
+      expect(v2.version).toBe(2);
+      expect(v2.storageType).toBe('r2');
+
+      // Read v2 back transparently
+      const get2 = await SELF.fetch(keyPath, { headers: authHeaders(MASTER_KEY) });
+      expect(get2.status).toBe(200);
+      const get2Body = (await get2.json()) as { version: number; value: typeof largePayload };
+      expect(get2Body.version).toBe(2);
+      expect(get2Body.value.retries).toBe(10);
+
+      // List versions
+      const verRes = await SELF.fetch(`${keyPath}/versions`, {
+        headers: authHeaders(MASTER_KEY),
+      });
+      expect(verRes.status).toBe(200);
+      const verBody = (await verRes.json()) as { versions: Array<{ version: number }> };
+      expect(verBody.versions.map((v) => v.version)).toEqual([2, 1]);
+
+      // Rollback to v1 -> creates v3 with v1 data
+      const rbRes = await SELF.fetch(`${keyPath}/rollback`, {
+        method: 'POST',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ targetVersion: 1, expectedVersion: 2 }),
+      });
+      expect(rbRes.status).toBe(200);
+      const v3 = (await rbRes.json()) as { version: number };
+      expect(v3.version).toBe(3);
+
+      const get3 = await SELF.fetch(`${keyPath}?raw=true`, { headers: authHeaders(MASTER_KEY) });
+      expect(get3.status).toBe(200);
+      expect(await get3.json()).toEqual({ retries: 3, timeoutMs: 5000 });
+    });
+  });
+
+  describe('Binary Payloads & Optional E2EE Metadata', () => {
+    it('stores and streams binary payloads in R2 with E2EE headers intact', async () => {
+      const binaryBytes = new Uint8Array([0x00, 0x01, 0x02, 0xde, 0xad, 0xbe, 0xef, 0xff]);
+      const encMeta = { alg: 'AES-256-GCM', iv: 'base64-iv-12bytes', keyId: 'laptop-key-1' };
+
+      const putRes = await SELF.fetch('http://localhost/v1/configs/vault/ssh-bundle.bin', {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, {
+          'Content-Type': 'application/octet-stream',
+          'X-Meow-Encrypted': 'true',
+          'X-Meow-Encryption-Meta': JSON.stringify(encMeta),
+          'X-Meow-Message': 'upload encrypted bundle',
+        }),
+        body: binaryBytes,
+      });
+      expect(putRes.status).toBe(201);
+      const meta = (await putRes.json()) as {
+        format: string;
+        storageType: string;
+        encrypted: boolean;
+        sizeBytes: number;
+      };
+      expect(meta.format).toBe('binary');
+      expect(meta.storageType).toBe('r2');
+      expect(meta.encrypted).toBe(true);
+      expect(meta.sizeBytes).toBe(binaryBytes.byteLength);
+
+      const getRes = await SELF.fetch('http://localhost/v1/configs/vault/ssh-bundle.bin', {
+        headers: authHeaders(MASTER_KEY),
+      });
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get('X-Meow-Encrypted')).toBe('true');
+      expect(JSON.parse(getRes.headers.get('X-Meow-Encryption-Meta') ?? '{}')).toEqual(encMeta);
+
+      const received = new Uint8Array(await getRes.arrayBuffer());
+      expect(Array.from(received)).toEqual(Array.from(binaryBytes));
+    });
+  });
+
+  describe('Delta Sync & Tombstones', () => {
+    it('tracks incremental changes including soft-deletes via sequence cursor', async () => {
+      // Initial push of 2 keys
+      await SELF.fetch('http://localhost/v1/configs/sync-ns/alpha', {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ value: { a: 1 } }),
+      });
+      await SELF.fetch('http://localhost/v1/configs/sync-ns/beta', {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ value: { b: 2 } }),
+      });
+
+      const sync1Res = await SELF.fetch(
+        'http://localhost/v1/sync/sync-ns?since=0&includeValues=true',
+        { headers: authHeaders(MASTER_KEY) },
+      );
+      expect(sync1Res.status).toBe(200);
+      const sync1 = (await sync1Res.json()) as {
+        cursor: number;
+        changes: Array<{ key: string; deleted: boolean; value?: unknown }>;
+      };
+      expect(sync1.changes.length).toBe(2);
+      expect(sync1.cursor).toBeGreaterThan(0);
+
+      // Delete "alpha" -> should appear as a tombstone in next delta pull
+      const delRes = await SELF.fetch('http://localhost/v1/configs/sync-ns/alpha', {
+        method: 'DELETE',
+        headers: authHeaders(MASTER_KEY),
+      });
+      expect(delRes.status).toBe(200);
+
+      const sync2Res = await SELF.fetch(
+        `http://localhost/v1/sync/sync-ns?since=${sync1.cursor}&includeValues=true`,
+        { headers: authHeaders(MASTER_KEY) },
+      );
+      const sync2 = (await sync2Res.json()) as {
+        cursor: number;
+        changes: Array<{ key: string; deleted: boolean }>;
+      };
+      expect(sync2.changes.length).toBe(1);
+      expect(sync2.changes[0]?.key).toBe('alpha');
+      expect(sync2.changes[0]?.deleted).toBe(true);
+    });
+  });
+
+  describe('JSON-RPC 2.0 Endpoint', () => {
+    it('handles single calls, batch calls, binary base64, and standard JSON-RPC errors', async () => {
+      // Batch set (JSON + Binary) and get
+      const batchRes = await SELF.fetch('http://localhost/rpc', {
+        method: 'POST',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify([
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'config.set',
+            params: {
+              namespace: 'rpc-ns',
+              key: 'agent-profile',
+              value: { role: 'coder', maxTokens: 4096 },
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'config.set',
+            params: {
+              namespace: 'rpc-ns',
+              key: 'weights.bin',
+              format: 'binary',
+              binaryBase64: 'SGVsbG8gTWVvd1N0YXRl', // "Hello MeowState"
+            },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'config.get',
+            params: { namespace: 'rpc-ns', key: 'weights.bin' },
+          },
+          {
+            jsonrpc: '2.0',
+            id: 4,
+            method: 'unknown.method',
+            params: {},
+          },
+        ]),
+      });
+
+      expect(batchRes.status).toBe(200);
+      const results = (await batchRes.json()) as Array<{
+        id: number;
+        result?: Record<string, unknown>;
+        error?: { code: number; message: string };
+      }>;
+
+      expect(results.length).toBe(4);
+      expect(results[0]?.result?.version).toBe(1);
+      expect(results[1]?.result?.format).toBe('binary');
+      expect(results[2]?.result?.binaryBase64).toBe('SGVsbG8gTWVvd1N0YXRl');
+      expect(results[3]?.error?.code).toBe(-32601);
+    });
+  });
+});

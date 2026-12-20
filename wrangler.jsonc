@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "meowstate",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-04-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "vars": {
+    "ENVIRONMENT": "development",
+    "INLINE_THRESHOLD_BYTES": "65536",
+    "MAX_PAYLOAD_BYTES": "10485760"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "meowstate-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "meowstate-blobs"
+    }
+  ]
+}

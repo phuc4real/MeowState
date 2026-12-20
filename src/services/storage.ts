@@ -1,0 +1,802 @@
+import { encodeBase64, formatEtag, normalizeEtag, sha256Hex } from '../lib/crypto';
+import {
+  AppBindings,
+  ConfigFormat,
+  ConfigRecord,
+  ConfigVersionRecord,
+  EncryptionMeta,
+  Errors,
+  StorageType,
+  VersionOperation,
+} from '../types';
+
+const textEncoder = new TextEncoder();
+
+interface ConfigRow {
+  namespace: string;
+  key: string;
+  current_version: number;
+  last_seq: number;
+  format: ConfigFormat;
+  content_type: string;
+  storage_type: StorageType;
+  inline_data: string | null;
+  r2_key: string | null;
+  size_bytes: number;
+  checksum_sha256: string;
+  etag: string;
+  encrypted: number;
+  encryption_meta: string | null;
+  metadata: string | null;
+  deleted: number;
+  updated_at: string;
+  updated_by: string;
+}
+
+interface VersionRow {
+  seq: number;
+  namespace: string;
+  key: string;
+  version: number;
+  operation: VersionOperation;
+  format: ConfigFormat;
+  content_type: string;
+  storage_type: StorageType;
+  inline_data: string | null;
+  r2_key: string | null;
+  size_bytes: number;
+  checksum_sha256: string;
+  etag: string;
+  encrypted: number;
+  encryption_meta: string | null;
+  metadata: string | null;
+  commit_message: string | null;
+  created_at: string;
+  created_by: string;
+}
+
+function getInlineThreshold(env: AppBindings): number {
+  const parsed = Number(env.INLINE_THRESHOLD_BYTES ?? '65536');
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 65536;
+}
+
+export function getMaxPayloadBytes(env: AppBindings): number {
+  const parsed = Number(env.MAX_PAYLOAD_BYTES ?? '10485760');
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10485760;
+}
+
+function mapConfigRow(row: ConfigRow): ConfigRecord {
+  return {
+    namespace: row.namespace,
+    key: row.key,
+    version: row.current_version,
+    seq: row.last_seq,
+    format: row.format,
+    contentType: row.content_type,
+    storageType: row.storage_type,
+    sizeBytes: row.size_bytes,
+    checksum: row.checksum_sha256,
+    etag: row.etag,
+    encrypted: row.encrypted === 1,
+    encryptionMeta: row.encryption_meta ? (JSON.parse(row.encryption_meta) as EncryptionMeta) : null,
+    metadata: row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : null,
+    deleted: row.deleted === 1,
+    updatedAt: row.updated_at,
+    updatedBy: row.updated_by,
+  };
+}
+
+function mapVersionRow(row: VersionRow): ConfigVersionRecord {
+  return {
+    seq: row.seq,
+    namespace: row.namespace,
+    key: row.key,
+    version: row.version,
+    operation: row.operation,
+    format: row.format,
+    contentType: row.content_type,
+    storageType: row.storage_type,
+    sizeBytes: row.size_bytes,
+    checksum: row.checksum_sha256,
+    etag: row.etag,
+    encrypted: row.encrypted === 1,
+    encryptionMeta: row.encryption_meta ? (JSON.parse(row.encryption_meta) as EncryptionMeta) : null,
+    metadata: row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : null,
+    commitMessage: row.commit_message,
+    createdAt: row.created_at,
+    createdBy: row.created_by,
+  };
+}
+
+function checkOptimisticLock(
+  existing: ConfigRow | null,
+  expectedVersion?: number,
+  ifMatch?: string,
+): void {
+  const currentVersion = existing ? existing.current_version : 0;
+
+  if (expectedVersion !== undefined && currentVersion !== expectedVersion) {
+    throw Errors.conflict(
+      `Version conflict: expected version ${expectedVersion}, but current version is ${currentVersion}`,
+      {
+        expectedVersion,
+        currentVersion,
+        currentEtag: existing?.etag ?? null,
+      },
+    );
+  }
+
+  if (ifMatch !== undefined && ifMatch.trim() !== '') {
+    const trimmed = ifMatch.trim();
+    if (trimmed === '*') {
+      if (!existing || existing.deleted === 1) {
+        throw Errors.preconditionFailed('Precondition failed: config does not exist');
+      }
+      return;
+    }
+    if (!existing || normalizeEtag(trimmed) !== normalizeEtag(existing.etag)) {
+      throw Errors.preconditionFailed('Precondition failed: ETag mismatch', {
+        expectedEtag: trimmed,
+        currentEtag: existing?.etag ?? null,
+        currentVersion,
+      });
+    }
+  }
+}
+
+export interface PutConfigInput {
+  namespace: string;
+  key: string;
+  format: ConfigFormat;
+  contentType?: string;
+  jsonValue?: unknown;
+  binaryBytes?: Uint8Array;
+  encrypted?: boolean;
+  encryptionMeta?: EncryptionMeta | null;
+  metadata?: Record<string, unknown> | null;
+  expectedVersion?: number;
+  ifMatch?: string;
+  message?: string;
+  actorId: string;
+}
+
+export async function putConfig(env: AppBindings, input: PutConfigInput): Promise<ConfigRecord> {
+  const maxBytes = getMaxPayloadBytes(env);
+  const inlineThreshold = getInlineThreshold(env);
+
+  let rawBytes: Uint8Array;
+  let serializedJson: string | null = null;
+  let contentType: string;
+
+  if (input.format === 'json') {
+    if (input.jsonValue === undefined) {
+      throw Errors.badRequest('JSON config requires a value');
+    }
+    serializedJson = JSON.stringify(input.jsonValue);
+    rawBytes = textEncoder.encode(serializedJson);
+    contentType = input.contentType ?? 'application/json';
+  } else {
+    if (!input.binaryBytes) {
+      throw Errors.badRequest('Binary config requires binary payload');
+    }
+    rawBytes = input.binaryBytes;
+    contentType = input.contentType ?? 'application/octet-stream';
+  }
+
+  if (rawBytes.byteLength > maxBytes) {
+    throw Errors.payloadTooLarge(
+      `Payload size (${rawBytes.byteLength} bytes) exceeds limit (${maxBytes} bytes)`,
+    );
+  }
+
+  const existing = await env.DB.prepare(
+    `SELECT * FROM configs WHERE namespace = ? AND key = ?`,
+  )
+    .bind(input.namespace, input.key)
+    .first<ConfigRow>();
+
+  checkOptimisticLock(existing, input.expectedVersion, input.ifMatch);
+
+  const nextVersion = (existing?.current_version ?? 0) + 1;
+  const checksum = await sha256Hex(rawBytes);
+  const etag = formatEtag(nextVersion, checksum);
+  const nowIso = new Date().toISOString();
+
+  const useR2 = input.format === 'binary' || rawBytes.byteLength > inlineThreshold;
+  const storageType: StorageType = useR2 ? 'r2' : 'inline';
+  let r2Key: string | null = null;
+  const inlineData: string | null = useR2 ? null : serializedJson;
+
+  if (useR2) {
+    const keyHash = await sha256Hex(input.key);
+    r2Key = `blobs/${input.namespace}/${keyHash}/v${nextVersion}-${crypto.randomUUID()}`;
+    await env.BUCKET.put(r2Key, rawBytes, {
+      httpMetadata: {
+        contentType,
+      },
+      customMetadata: {
+        namespace: input.namespace,
+        key: input.key,
+        version: String(nextVersion),
+        checksum,
+        encrypted: input.encrypted ? '1' : '0',
+      },
+    });
+  }
+
+  const encryptedFlag = input.encrypted ? 1 : 0;
+  const encryptionMetaJson = input.encryptionMeta ? JSON.stringify(input.encryptionMeta) : null;
+  const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
+
+  try {
+    const insertVersionStmt = env.DB.prepare(
+      `INSERT INTO config_versions (
+        namespace, key, version, operation, format, content_type,
+        storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
+        encrypted, encryption_meta, metadata, commit_message, created_at, created_by
+      ) VALUES (?, ?, ?, 'put', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      RETURNING seq`,
+    ).bind(
+      input.namespace,
+      input.key,
+      nextVersion,
+      input.format,
+      contentType,
+      storageType,
+      inlineData,
+      r2Key,
+      rawBytes.byteLength,
+      checksum,
+      etag,
+      encryptedFlag,
+      encryptionMetaJson,
+      metadataJson,
+      input.message ?? null,
+      nowIso,
+      input.actorId,
+    );
+
+    const upsertConfigStmt = env.DB.prepare(
+      `INSERT INTO configs (
+        namespace, key, current_version, last_seq, format, content_type,
+        storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
+        encrypted, encryption_meta, metadata, deleted, updated_at, updated_by
+      ) VALUES (
+        ?, ?, ?,
+        (SELECT seq FROM config_versions WHERE namespace = ? AND key = ? AND version = ?),
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+      )
+      ON CONFLICT(namespace, key) DO UPDATE SET
+        current_version = excluded.current_version,
+        last_seq = excluded.last_seq,
+        format = excluded.format,
+        content_type = excluded.content_type,
+        storage_type = excluded.storage_type,
+        inline_data = excluded.inline_data,
+        r2_key = excluded.r2_key,
+        size_bytes = excluded.size_bytes,
+        checksum_sha256 = excluded.checksum_sha256,
+        etag = excluded.etag,
+        encrypted = excluded.encrypted,
+        encryption_meta = excluded.encryption_meta,
+        metadata = excluded.metadata,
+        deleted = 0,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by`,
+    ).bind(
+      input.namespace,
+      input.key,
+      nextVersion,
+      input.namespace,
+      input.key,
+      nextVersion,
+      input.format,
+      contentType,
+      storageType,
+      inlineData,
+      r2Key,
+      rawBytes.byteLength,
+      checksum,
+      etag,
+      encryptedFlag,
+      encryptionMetaJson,
+      metadataJson,
+      nowIso,
+      input.actorId,
+    );
+
+    const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]);
+    const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
+    const seq = insertedRow?.seq ?? 0;
+
+    return {
+      namespace: input.namespace,
+      key: input.key,
+      version: nextVersion,
+      seq,
+      format: input.format,
+      contentType,
+      storageType,
+      sizeBytes: rawBytes.byteLength,
+      checksum,
+      etag,
+      encrypted: input.encrypted ?? false,
+      encryptionMeta: input.encryptionMeta ?? null,
+      metadata: input.metadata ?? null,
+      deleted: false,
+      updatedAt: nowIso,
+      updatedBy: input.actorId,
+    };
+  } catch (err) {
+    // Clean up orphaned R2 object if D1 commit failed (e.g. concurrent version race)
+    if (r2Key) {
+      await env.BUCKET.delete(r2Key).catch(() => {});
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('UNIQUE constraint failed')) {
+      throw Errors.conflict('Concurrent write conflict; please retry with latest version');
+    }
+    throw err;
+  }
+}
+
+export interface LoadedConfigPayload {
+  record: ConfigRecord;
+  jsonValue?: unknown;
+  r2Object?: R2ObjectBody | null;
+  inlineText?: string | null;
+}
+
+export async function getConfig(
+  env: AppBindings,
+  namespace: string,
+  key: string,
+  options?: { version?: number; includePayload?: boolean; includeDeleted?: boolean },
+): Promise<LoadedConfigPayload | null> {
+  const includePayload = options?.includePayload ?? true;
+
+  if (options?.version !== undefined) {
+    const verRow = await env.DB.prepare(
+      `SELECT * FROM config_versions WHERE namespace = ? AND key = ? AND version = ?`,
+    )
+      .bind(namespace, key, options.version)
+      .first<VersionRow>();
+
+    if (!verRow) return null;
+
+    const record: ConfigRecord = {
+      namespace: verRow.namespace,
+      key: verRow.key,
+      version: verRow.version,
+      seq: verRow.seq,
+      format: verRow.format,
+      contentType: verRow.content_type,
+      storageType: verRow.storage_type,
+      sizeBytes: verRow.size_bytes,
+      checksum: verRow.checksum_sha256,
+      etag: verRow.etag,
+      encrypted: verRow.encrypted === 1,
+      encryptionMeta: verRow.encryption_meta
+        ? (JSON.parse(verRow.encryption_meta) as EncryptionMeta)
+        : null,
+      metadata: verRow.metadata ? (JSON.parse(verRow.metadata) as Record<string, unknown>) : null,
+      deleted: verRow.operation === 'delete',
+      updatedAt: verRow.created_at,
+      updatedBy: verRow.created_by,
+    };
+
+    if (!includePayload || record.deleted) {
+      return { record };
+    }
+
+    return hydratePayload(env, record, verRow.inline_data, verRow.r2_key);
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT * FROM configs WHERE namespace = ? AND key = ?`,
+  )
+    .bind(namespace, key)
+    .first<ConfigRow>();
+
+  if (!row) return null;
+  if (row.deleted === 1 && !options?.includeDeleted) return null;
+
+  const record = mapConfigRow(row);
+  if (!includePayload || record.deleted) {
+    return { record };
+  }
+
+  return hydratePayload(env, record, row.inline_data, row.r2_key);
+}
+
+async function hydratePayload(
+  env: AppBindings,
+  record: ConfigRecord,
+  inlineData: string | null,
+  r2Key: string | null,
+): Promise<LoadedConfigPayload> {
+  if (record.storageType === 'inline' && inlineData !== null) {
+    return {
+      record,
+      inlineText: inlineData,
+      jsonValue: record.format === 'json' ? JSON.parse(inlineData) : undefined,
+    };
+  }
+
+  if (record.storageType === 'r2' && r2Key) {
+    const r2Object = await env.BUCKET.get(r2Key);
+    if (!r2Object) {
+      throw Errors.internal(`Backing R2 object missing for ${record.namespace}/${record.key}@v${record.version}`);
+    }
+    if (record.format === 'json') {
+      const text = await r2Object.text();
+      return {
+        record,
+        inlineText: text,
+        jsonValue: JSON.parse(text),
+      };
+    }
+    return {
+      record,
+      r2Object,
+    };
+  }
+
+  return { record };
+}
+
+export async function deleteConfig(
+  env: AppBindings,
+  input: {
+    namespace: string;
+    key: string;
+    expectedVersion?: number;
+    ifMatch?: string;
+    message?: string;
+    actorId: string;
+  },
+): Promise<ConfigRecord> {
+  const existing = await env.DB.prepare(
+    `SELECT * FROM configs WHERE namespace = ? AND key = ?`,
+  )
+    .bind(input.namespace, input.key)
+    .first<ConfigRow>();
+
+  if (!existing || existing.deleted === 1) {
+    throw Errors.notFound(`Config '${input.namespace}/${input.key}' not found`);
+  }
+
+  checkOptimisticLock(existing, input.expectedVersion, input.ifMatch);
+
+  const nextVersion = existing.current_version + 1;
+  const emptyChecksum = await sha256Hex('');
+  const etag = formatEtag(nextVersion, emptyChecksum);
+  const nowIso = new Date().toISOString();
+
+  const insertVersionStmt = env.DB.prepare(
+    `INSERT INTO config_versions (
+      namespace, key, version, operation, format, content_type,
+      storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
+      encrypted, encryption_meta, metadata, commit_message, created_at, created_by
+    ) VALUES (?, ?, ?, 'delete', ?, ?, 'none', NULL, NULL, 0, ?, ?, 0, NULL, NULL, ?, ?, ?)
+    RETURNING seq`,
+  ).bind(
+    input.namespace,
+    input.key,
+    nextVersion,
+    existing.format,
+    existing.content_type,
+    emptyChecksum,
+    etag,
+    input.message ?? null,
+    nowIso,
+    input.actorId,
+  );
+
+  const updateConfigStmt = env.DB.prepare(
+    `UPDATE configs SET
+      current_version = ?,
+      last_seq = (SELECT seq FROM config_versions WHERE namespace = ? AND key = ? AND version = ?),
+      storage_type = 'none',
+      inline_data = NULL,
+      r2_key = NULL,
+      size_bytes = 0,
+      checksum_sha256 = ?,
+      etag = ?,
+      encrypted = 0,
+      encryption_meta = NULL,
+      deleted = 1,
+      updated_at = ?,
+      updated_by = ?
+     WHERE namespace = ? AND key = ?`,
+  ).bind(
+    nextVersion,
+    input.namespace,
+    input.key,
+    nextVersion,
+    emptyChecksum,
+    etag,
+    nowIso,
+    input.actorId,
+    input.namespace,
+    input.key,
+  );
+
+  const results = await env.DB.batch([insertVersionStmt, updateConfigStmt]);
+  const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
+
+  return {
+    namespace: input.namespace,
+    key: input.key,
+    version: nextVersion,
+    seq: insertedRow?.seq ?? 0,
+    format: existing.format,
+    contentType: existing.content_type,
+    storageType: 'none',
+    sizeBytes: 0,
+    checksum: emptyChecksum,
+    etag,
+    encrypted: false,
+    encryptionMeta: null,
+    metadata: null,
+    deleted: true,
+    updatedAt: nowIso,
+    updatedBy: input.actorId,
+  };
+}
+
+export async function listConfigs(
+  env: AppBindings,
+  namespace: string,
+  options?: { prefix?: string; includeDeleted?: boolean; limit?: number; cursor?: string },
+): Promise<{ items: ConfigRecord[]; nextCursor: string | null }> {
+  const limit = Math.min(Math.max(options?.limit ?? 100, 1), 500);
+  const conditions = ['namespace = ?'];
+  const params: unknown[] = [namespace];
+
+  if (!options?.includeDeleted) {
+    conditions.push('deleted = 0');
+  }
+  if (options?.prefix) {
+    conditions.push('key LIKE ?');
+    params.push(`${options.prefix}%`);
+  }
+  if (options?.cursor) {
+    conditions.push('key > ?');
+    params.push(options.cursor);
+  }
+
+  params.push(limit + 1);
+
+  const sql = `SELECT * FROM configs WHERE ${conditions.join(' AND ')} ORDER BY key ASC LIMIT ?`;
+  const result = await env.DB.prepare(sql).bind(...params).all<ConfigRow>();
+  const rows = result.results ?? [];
+
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const nextCursor = hasMore ? page[page.length - 1]!.key : null;
+
+  return {
+    items: page.map(mapConfigRow),
+    nextCursor,
+  };
+}
+
+export async function listVersions(
+  env: AppBindings,
+  namespace: string,
+  key: string,
+  limit = 50,
+): Promise<ConfigVersionRecord[]> {
+  const safeLimit = Math.min(Math.max(limit, 1), 200);
+  const result = await env.DB.prepare(
+    `SELECT * FROM config_versions
+     WHERE namespace = ? AND key = ?
+     ORDER BY version DESC
+     LIMIT ?`,
+  )
+    .bind(namespace, key, safeLimit)
+    .all<VersionRow>();
+
+  return (result.results ?? []).map(mapVersionRow);
+}
+
+export async function rollbackConfig(
+  env: AppBindings,
+  input: {
+    namespace: string;
+    key: string;
+    targetVersion: number;
+    expectedVersion?: number;
+    ifMatch?: string;
+    message?: string;
+    actorId: string;
+  },
+): Promise<ConfigRecord> {
+  const [existing, target] = await Promise.all([
+    env.DB.prepare(`SELECT * FROM configs WHERE namespace = ? AND key = ?`)
+      .bind(input.namespace, input.key)
+      .first<ConfigRow>(),
+    env.DB.prepare(
+      `SELECT * FROM config_versions WHERE namespace = ? AND key = ? AND version = ?`,
+    )
+      .bind(input.namespace, input.key, input.targetVersion)
+      .first<VersionRow>(),
+  ]);
+
+  if (!target) {
+    throw Errors.notFound(
+      `Version ${input.targetVersion} not found for '${input.namespace}/${input.key}'`,
+    );
+  }
+  if (target.operation === 'delete') {
+    throw Errors.badRequest('Cannot rollback to a deleted tombstone version');
+  }
+
+  checkOptimisticLock(existing, input.expectedVersion, input.ifMatch);
+
+  const nextVersion = (existing?.current_version ?? 0) + 1;
+  const etag = formatEtag(nextVersion, target.checksum_sha256);
+  const nowIso = new Date().toISOString();
+  const commitMessage = input.message ?? `Rollback to v${input.targetVersion}`;
+
+  const insertVersionStmt = env.DB.prepare(
+    `INSERT INTO config_versions (
+      namespace, key, version, operation, format, content_type,
+      storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
+      encrypted, encryption_meta, metadata, commit_message, created_at, created_by
+    ) VALUES (?, ?, ?, 'rollback', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    RETURNING seq`,
+  ).bind(
+    input.namespace,
+    input.key,
+    nextVersion,
+    target.format,
+    target.content_type,
+    target.storage_type,
+    target.inline_data,
+    target.r2_key,
+    target.size_bytes,
+    target.checksum_sha256,
+    etag,
+    target.encrypted,
+    target.encryption_meta,
+    target.metadata,
+    commitMessage,
+    nowIso,
+    input.actorId,
+  );
+
+  const upsertConfigStmt = env.DB.prepare(
+    `INSERT INTO configs (
+      namespace, key, current_version, last_seq, format, content_type,
+      storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
+      encrypted, encryption_meta, metadata, deleted, updated_at, updated_by
+    ) VALUES (
+      ?, ?, ?,
+      (SELECT seq FROM config_versions WHERE namespace = ? AND key = ? AND version = ?),
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?
+    )
+    ON CONFLICT(namespace, key) DO UPDATE SET
+      current_version = excluded.current_version,
+      last_seq = excluded.last_seq,
+      format = excluded.format,
+      content_type = excluded.content_type,
+      storage_type = excluded.storage_type,
+      inline_data = excluded.inline_data,
+      r2_key = excluded.r2_key,
+      size_bytes = excluded.size_bytes,
+      checksum_sha256 = excluded.checksum_sha256,
+      etag = excluded.etag,
+      encrypted = excluded.encrypted,
+      encryption_meta = excluded.encryption_meta,
+      metadata = excluded.metadata,
+      deleted = 0,
+      updated_at = excluded.updated_at,
+      updated_by = excluded.updated_by`,
+  ).bind(
+    input.namespace,
+    input.key,
+    nextVersion,
+    input.namespace,
+    input.key,
+    nextVersion,
+    target.format,
+    target.content_type,
+    target.storage_type,
+    target.inline_data,
+    target.r2_key,
+    target.size_bytes,
+    target.checksum_sha256,
+    etag,
+    target.encrypted,
+    target.encryption_meta,
+    target.metadata,
+    nowIso,
+    input.actorId,
+  );
+
+  const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]);
+  const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
+
+  return {
+    namespace: input.namespace,
+    key: input.key,
+    version: nextVersion,
+    seq: insertedRow?.seq ?? 0,
+    format: target.format,
+    contentType: target.content_type,
+    storageType: target.storage_type,
+    sizeBytes: target.size_bytes,
+    checksum: target.checksum_sha256,
+    etag,
+    encrypted: target.encrypted === 1,
+    encryptionMeta: target.encryption_meta
+      ? (JSON.parse(target.encryption_meta) as EncryptionMeta)
+      : null,
+    metadata: target.metadata ? (JSON.parse(target.metadata) as Record<string, unknown>) : null,
+    deleted: false,
+    updatedAt: nowIso,
+    updatedBy: input.actorId,
+  };
+}
+
+export interface SyncChangeItem extends ConfigRecord {
+  value?: unknown;
+  binaryBase64?: string;
+}
+
+export async function pullSync(
+  env: AppBindings,
+  namespace: string,
+  options?: { since?: number; includeValues?: boolean; limit?: number },
+): Promise<{ namespace: string; cursor: number; hasMore: boolean; changes: SyncChangeItem[] }> {
+  const since = Math.max(options?.since ?? 0, 0);
+  const limit = Math.min(Math.max(options?.limit ?? 100, 1), 200);
+  const includeValues = options?.includeValues ?? false;
+
+  const result = await env.DB.prepare(
+    `SELECT * FROM configs
+     WHERE namespace = ? AND last_seq > ?
+     ORDER BY last_seq ASC
+     LIMIT ?`,
+  )
+    .bind(namespace, since, limit + 1)
+    .all<ConfigRow>();
+
+  const rows = result.results ?? [];
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const cursor = page.length > 0 ? page[page.length - 1]!.last_seq : since;
+
+  const changes: SyncChangeItem[] = [];
+  for (const row of page) {
+    const record = mapConfigRow(row);
+    const item: SyncChangeItem = { ...record };
+
+    if (includeValues && !record.deleted) {
+      if (record.storageType === 'inline' && row.inline_data !== null) {
+        item.value = JSON.parse(row.inline_data);
+      } else if (record.storageType === 'r2' && row.r2_key) {
+        const obj = await env.BUCKET.get(row.r2_key);
+        if (obj) {
+          if (record.format === 'json') {
+            item.value = JSON.parse(await obj.text());
+          } else {
+            const buf = new Uint8Array(await obj.arrayBuffer());
+            item.binaryBase64 = encodeBase64(buf);
+          }
+        }
+      }
+    }
+
+    changes.push(item);
+  }
+
+  return {
+    namespace,
+    cursor,
+    hasMore,
+    changes,
+  };
+}
