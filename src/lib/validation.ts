@@ -56,6 +56,7 @@ export const putJsonEnvelopeSchema = z.object({
   metadata: z.record(z.unknown()).nullable().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
+  skipIfUnchanged: z.boolean().optional(),
 });
 
 export const rollbackSchema = z.object({
@@ -79,6 +80,7 @@ export const batchSyncSchema = z.object({
         metadata: z.record(z.unknown()).nullable().optional(),
         expectedVersion: z.number().int().nonnegative().optional(),
         message: z.string().max(500).optional(),
+        skipIfUnchanged: z.boolean().optional(),
       }),
     )
     .max(50)

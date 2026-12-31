@@ -19,6 +19,7 @@ import {
   putConfig,
   rollbackConfig,
   type LoadedConfigPayload,
+  type PutConfigResult,
 } from '../services/storage';
 import { Errors, type EncryptionMeta, type HonoAppEnv } from '../types';
 
@@ -67,6 +68,11 @@ function buildGetResponse(loaded: LoadedConfigPayload, rawMode: boolean): Respon
     }),
     { status: 200, headers },
   );
+}
+
+/** 201 only when this request created the key. */
+function putStatus(record: PutConfigResult): 200 | 201 {
+  return record.version === 1 && !record.unchanged ? 201 : 200;
 }
 
 // List configs in namespace
@@ -222,6 +228,7 @@ configsRoutes.put('/:namespace/:key{.+}', async (c) => {
   const ifMatch = c.req.header('If-Match');
   const headerEncrypted = c.req.header('X-Meow-Encrypted') === 'true';
   const headerMessage = c.req.header('X-Meow-Message') || undefined;
+  const headerSkipIfUnchanged = c.req.header('X-Meow-Skip-If-Unchanged') === 'true';
 
   const rawEncryptionMeta = parseJsonHeader<unknown>(
     c.req.header('X-Meow-Encryption-Meta'),
@@ -255,12 +262,13 @@ configsRoutes.put('/:namespace/:key{.+}', async (c) => {
       expectedVersion: headerExpectedVersion,
       ifMatch,
       message: headerMessage,
+      skipIfUnchanged: headerSkipIfUnchanged,
       actorId: principal.id,
     });
 
     c.header('ETag', record.etag);
     c.header('X-Meow-Version', String(record.version));
-    return c.json(record, record.version === 1 ? 201 : 200);
+    return c.json(record, putStatus(record));
   }
 
   const parsedJson = await c.req.json().catch(() => {
@@ -280,12 +288,13 @@ configsRoutes.put('/:namespace/:key{.+}', async (c) => {
       expectedVersion: headerExpectedVersion,
       ifMatch,
       message: headerMessage,
+      skipIfUnchanged: headerSkipIfUnchanged,
       actorId: principal.id,
     });
 
     c.header('ETag', record.etag);
     c.header('X-Meow-Version', String(record.version));
-    return c.json(record, record.version === 1 ? 201 : 200);
+    return c.json(record, putStatus(record));
   }
 
   const envelope = putJsonEnvelopeSchema.safeParse(parsedJson);
@@ -308,12 +317,13 @@ configsRoutes.put('/:namespace/:key{.+}', async (c) => {
     expectedVersion: envelope.data.expectedVersion ?? headerExpectedVersion,
     ifMatch,
     message: envelope.data.message ?? headerMessage,
+    skipIfUnchanged: envelope.data.skipIfUnchanged ?? headerSkipIfUnchanged,
     actorId: principal.id,
   });
 
   c.header('ETag', record.etag);
   c.header('X-Meow-Version', String(record.version));
-  return c.json(record, record.version === 1 ? 201 : 200);
+  return c.json(record, putStatus(record));
 });
 
 // Soft-delete config (records tombstone for delta sync)

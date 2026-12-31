@@ -169,10 +169,27 @@ export interface PutConfigInput {
   expectedVersion?: number;
   ifMatch?: string;
   message?: string;
+  /** Return the current version instead of creating a new one when nothing would change. */
+  skipIfUnchanged?: boolean;
   actorId: string;
 }
 
-export async function putConfig(env: AppBindings, input: PutConfigInput): Promise<ConfigRecord> {
+export interface PutConfigResult extends ConfigRecord {
+  /** Set when `skipIfUnchanged` applied and no version was created. */
+  unchanged?: true;
+}
+
+/** Whether the stored value of an R2-backed row can still be read. */
+async function hasIntactBlob(env: AppBindings, row: ConfigRow): Promise<boolean> {
+  if (row.storage_type !== 'r2') return true;
+  const blob = row.r2_key ? await env.BUCKET.head(row.r2_key) : null;
+  return blob?.size === row.size_bytes;
+}
+
+export async function putConfig(
+  env: AppBindings,
+  input: PutConfigInput,
+): Promise<PutConfigResult> {
   const maxBytes = getMaxPayloadBytes(env);
   const inlineThreshold = getInlineThreshold(env);
 
@@ -211,6 +228,26 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
 
   const nextVersion = (existing?.current_version ?? 0) + 1;
   const checksum = await sha256Hex(rawBytes);
+  const encryptedFlag = input.encrypted ? 1 : 0;
+  const encryptionMetaJson = input.encryptionMeta ? JSON.stringify(input.encryptionMeta) : null;
+  const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
+
+  if (
+    input.skipIfUnchanged &&
+    existing &&
+    existing.deleted === 0 &&
+    existing.checksum_sha256 === checksum &&
+    existing.format === input.format &&
+    existing.content_type === contentType &&
+    existing.encrypted === encryptedFlag &&
+    existing.encryption_meta === encryptionMetaJson &&
+    existing.metadata === metadataJson &&
+    // Writing the same value again is how a lost blob gets repaired, so never skip that
+    (await hasIntactBlob(env, existing))
+  ) {
+    return { ...mapConfigRow(existing), unchanged: true };
+  }
+
   const etag = formatEtag(nextVersion, checksum);
   const nowIso = new Date().toISOString();
 
@@ -237,10 +274,6 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
       },
     });
   }
-
-  const encryptedFlag = input.encrypted ? 1 : 0;
-  const encryptionMetaJson = input.encryptionMeta ? JSON.stringify(input.encryptionMeta) : null;
-  const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
 
   try {
     const insertVersionStmt = env.DB.prepare(

@@ -98,6 +98,7 @@ syncRoutes.post('/:namespace/batch', async (c) => {
         metadata: item.metadata,
         expectedVersion: item.expectedVersion,
         message: item.message,
+        skipIfUnchanged: item.skipIfUnchanged,
         actorId: principal.id,
       });
       putResults.push({ ok: true, ...record });

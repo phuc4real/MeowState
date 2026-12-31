@@ -515,6 +515,107 @@ describe('MeowState Serverless Config Sync', () => {
     });
   });
 
+  describe('skipIfUnchanged', () => {
+    const target = { namespace: 'skip-ns', key: 'settings', actorId: 'test' };
+    const base = { ...target, format: 'json' as const, jsonValue: { a: 1 }, metadata: { env: 'prod' } };
+    const skip = { skipIfUnchanged: true };
+
+    it('keeps version and seq when nothing changed, and is off by default', async () => {
+      const first = await putConfig(env, base);
+      const again = await putConfig(env, { ...base, ...skip, message: 'same content' });
+      expect(again).toEqual({ ...first, unchanged: true });
+
+      const byDefault = await putConfig(env, base);
+      expect(byDefault.version).toBe(2);
+      expect(byDefault).not.toHaveProperty('unchanged');
+    });
+
+    it.each([
+      ['value', { jsonValue: { a: 2 } }],
+      ['content type', { contentType: 'application/vnd.meow+json' }],
+      ['encrypted flag', { encrypted: true }],
+      ['encryption metadata', { encryptionMeta: { alg: 'AES-256-GCM' } }],
+      ['metadata', { metadata: { env: 'dev' } }],
+      ['format', { format: 'binary' as const, binaryBytes: new TextEncoder().encode('{"a":1}'), contentType: 'application/json' }],
+    ])('writes a new version when the %s changed', async (_name, change) => {
+      await putConfig(env, base);
+      const second = await putConfig(env, { ...base, ...change, ...skip });
+      expect(second.version).toBe(2);
+      expect(second).not.toHaveProperty('unchanged');
+    });
+
+    it('still enforces optimistic locking and restores deleted keys', async () => {
+      await putConfig(env, base);
+      await expect(
+        putConfig(env, { ...base, ...skip, expectedVersion: 0 }),
+      ).rejects.toMatchObject({ status: 409 });
+
+      await deleteConfig(env, target);
+      const restored = await putConfig(env, { ...base, ...skip });
+      expect(restored).toMatchObject({ version: 3, deleted: false });
+      expect(restored).not.toHaveProperty('unchanged');
+    });
+
+    it('skips an intact blob but rewrites a missing or damaged one', async () => {
+      const blob = { ...target, format: 'binary' as const, binaryBytes: new Uint8Array([1, 2, 3]) };
+      const only = async () => (await env.BUCKET.list({ prefix: 'blobs/skip-ns/' })).objects;
+
+      await putConfig(env, blob);
+      expect((await putConfig(env, { ...blob, ...skip })).unchanged).toBe(true);
+      expect(await only()).toHaveLength(1);
+
+      await env.BUCKET.delete((await only())[0]!.key);
+      expect((await putConfig(env, { ...blob, ...skip })).version).toBe(2);
+
+      await env.BUCKET.put((await only())[0]!.key, 'x');
+      expect((await putConfig(env, { ...blob, ...skip })).version).toBe(3);
+    });
+
+    it('is available on every write endpoint', async () => {
+      const url = 'http://localhost/v1/configs/skip-api';
+      const send = async (path: string, method: string, type: string, body: string, header = false) => {
+        const res = await SELF.fetch(path, {
+          method,
+          headers: authHeaders(MASTER_KEY, {
+            'Content-Type': type,
+            ...(header ? { 'X-Meow-Skip-If-Unchanged': 'true' } : {}),
+          }),
+          body,
+        });
+        return { status: res.status, body: (await res.json()) as any };
+      };
+      const json = 'application/json';
+      const unchanged = { status: 200, body: { version: 1, unchanged: true } };
+
+      const envelope = JSON.stringify({ value: { a: 1 }, skipIfUnchanged: true });
+      expect((await send(`${url}/env`, 'PUT', json, envelope)).status).toBe(201);
+      expect(await send(`${url}/env`, 'PUT', json, envelope)).toMatchObject(unchanged);
+
+      expect((await send(`${url}/raw?raw=true`, 'PUT', json, '{"a":1}', true)).status).toBe(201);
+      expect(await send(`${url}/raw?raw=true`, 'PUT', json, '{"a":1}', true)).toMatchObject(unchanged);
+
+      const octet = 'application/octet-stream';
+      expect((await send(`${url}/bin`, 'PUT', octet, 'bytes', true)).status).toBe(201);
+      expect(await send(`${url}/bin`, 'PUT', octet, 'bytes', true)).toMatchObject(unchanged);
+
+      const batch = JSON.stringify({ put: [{ key: 'env', value: { a: 1 }, skipIfUnchanged: true }] });
+      expect(
+        (await send('http://localhost/v1/sync/skip-api/batch', 'POST', json, batch)).body.put,
+      ).toMatchObject([{ ok: true, version: 1, unchanged: true }]);
+
+      const rpc = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'config.set',
+        params: { namespace: 'skip-api', key: 'env', value: { a: 1 }, skipIfUnchanged: true },
+      });
+      expect((await send('http://localhost/rpc', 'POST', json, rpc)).body.result).toMatchObject({
+        version: 1,
+        unchanged: true,
+      });
+    });
+  });
+
   describe('JSON-RPC 2.0 Endpoint', () => {
     it('handles single calls, batch calls, binary base64, and standard JSON-RPC errors', async () => {
       // Batch set (JSON + Binary) and get

@@ -70,6 +70,7 @@ const rpcSetSchema = z.object({
   metadata: z.record(z.unknown()).nullable().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
+  skipIfUnchanged: z.boolean().optional(),
 });
 
 const rpcDeleteSchema = z.object({
@@ -185,6 +186,7 @@ async function dispatchMethod(
         metadata: p.metadata,
         expectedVersion: p.expectedVersion,
         message: p.message,
+        skipIfUnchanged: p.skipIfUnchanged,
         actorId: principal.id,
       });
     }

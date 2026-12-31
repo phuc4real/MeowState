@@ -27,6 +27,7 @@ app.use(
       'X-Meow-Encryption-Meta',
       'X-Meow-Metadata',
       'X-Meow-Message',
+      'X-Meow-Skip-If-Unchanged',
     ],
     exposeHeaders: [
       'ETag',
