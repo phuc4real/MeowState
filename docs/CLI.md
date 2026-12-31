@@ -56,6 +56,7 @@ meowstate deleted  <folder> --key-file <file>              # files that were del
 ## How it behaves
 
 - **Deletions are synced.** The server keeps the earlier versions: `deleted` lists the files and `restore --to <version>` brings one back.
+- **Pruning limits what can be restored.** Versions that a [cleanup](./USAGE_GUIDE.md#6-cleaning-up-old-versions) removed are gone, also those of deleted files.
 - **Restored files win.** The next `push` or `sync` uploads what you restored as a new version, also over changes this machine never got.
 - **Local files that are replaced or deleted are kept** in `~/.meowstate/replaced` for 30 days, unencrypted.
 - **Conflicts are not merged.** By default a conflict is reported and neither side is touched. `local` sends this side as a new version. `remote` takes the server's. A choice the command cannot carry out, such as `push --on-conflict remote`, leaves the conflict.

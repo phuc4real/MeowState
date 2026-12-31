@@ -2,8 +2,10 @@ import { Hono, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { limitRate, requireAuth } from './middleware/auth';
+import { checkRoutes } from './routes/check';
 import { configsRoutes } from './routes/configs';
 import { namespacesRoutes } from './routes/namespaces';
+import { pruneRoutes } from './routes/prune';
 import { rpcRoutes } from './routes/rpc';
 import { syncRoutes } from './routes/sync';
 import { tokensRoutes } from './routes/tokens';
@@ -29,6 +31,7 @@ app.use(
       'X-Meow-Encryption-Meta',
       'X-Meow-Metadata',
       'X-Meow-Message',
+      'X-Meow-Skip-If-Unchanged',
     ],
     exposeHeaders: [
       'ETag',
@@ -96,6 +99,8 @@ app.route('/v1/tokens', tokensRoutes);
 app.route('/v1/namespaces', namespacesRoutes);
 app.route('/v1/configs', configsRoutes);
 app.route('/v1/sync', syncRoutes);
+app.route('/v1/check', checkRoutes);
+app.route('/v1/prune', pruneRoutes);
 app.route('/rpc', rpcRoutes);
 
 // 404 fallback

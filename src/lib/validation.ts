@@ -67,12 +67,20 @@ export const putJsonEnvelopeSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
+  skipIfUnchanged: z.boolean().optional(),
 });
 
 export const rollbackSchema = z.object({
   targetVersion: z.number().int().positive(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
+});
+
+/** Strict: a misspelled option must fail instead of falling back to a default that deletes more. */
+export const pruneSchema = z.strictObject({
+  keepVersions: z.number().int().min(1).max(10000).default(10),
+  keepDays: z.number().int().min(1).max(3650).default(30),
+  dryRun: z.boolean().default(true),
 });
 
 export const batchSyncSchema = z.object({
@@ -89,6 +97,7 @@ export const batchSyncSchema = z.object({
       metadata: z.record(z.string(), z.unknown()).nullable().optional(),
       expectedVersion: z.number().int().nonnegative().optional(),
       message: z.string().max(500).optional(),
+      skipIfUnchanged: z.boolean().optional(),
     }),
     0,
     50,

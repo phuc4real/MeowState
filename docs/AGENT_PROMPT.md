@@ -28,6 +28,7 @@ You have access to **MeowState**, a serverless Config-as-a-Service hosted on Clo
 - **NEVER** hardcode, print, log, or commit `MEOWSTATE_TOKEN` or `ADMIN_MASTER_KEY` into source code or config values.
 - **Respect E2EE configs**: Before modifying any key, check `encrypted` (`X-Meow-Encrypted`). If `encrypted: true`, treat the payload as opaque ciphertext and **do not overwrite it with plaintext** unless the user explicitly instructs you and supplies the client-side encryption workflow.
 - **Always use Optimistic Locking on updates**: Read the current `version` (or `ETag`) first, then pass `expectedVersion` (or `If-Match`) when writing. On `409 Conflict` / `412 Precondition Failed` / JSON-RPC `-32009`, re-fetch the latest version, merge safely, and retry (max 3 attempts).
+- **Never call `storage.prune` with `dryRun: false`** unless the user explicitly asks for it: it deletes version history permanently.
 - **Always include a concise `message`** describing why a config was changed so version history remains auditable.
 
 ## Choosing Between REST and JSON-RPC 2.0
@@ -47,6 +48,7 @@ Available methods:
 2. **Write config (with optimistic lock)**:
    `{ "jsonrpc": "2.0", "id": 2, "method": "config.set", "params": { "namespace": "<ns>", "key": "<key>", "value": { ... }, "expectedVersion": 1, "message": "update model config" } }`
    - For new keys, pass `"expectedVersion": 0`.
+   - When pushing a file that may not have changed, pass `"skipIfUnchanged": true`. If `result.unchanged === true`, no new version was created.
    - For binary payloads, pass `"format": "binary"` and `"binaryBase64": "<base64>"`.
    - For E2EE payloads, also pass `"encrypted": true` and `"encryptionMeta": { "alg": "AES-256-GCM", "iv": "...", "keyId": "..." }`.
 3. **List keys in namespace**:
@@ -55,6 +57,7 @@ Available methods:
    `{ "jsonrpc": "2.0", "id": 4, "method": "sync.pull", "params": { "namespace": "<ns>", "since": 0, "includeValues": true, "limit": 100 } }`
    - Persist `result.cursor` locally; pass it as `since` on the next sync.
    - Check `change.deleted === true` to remove locally deleted keys.
+   - If `change.valueMissing === true`, the server lost that value: keep the local copy, do not treat it as deleted or empty, and report the key to the user.
    - If `result.hasMore === true`, loop with `since = result.cursor`.
 5. **View version history & Rollback**:
    - History: `method: "config.versions"`, `params: { "namespace": "<ns>", "key": "<key>", "limit": 20 }`

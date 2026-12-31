@@ -76,7 +76,8 @@ All `/v1/*` and `/rpc` endpoints require one of:
       "encryptionMeta": null,
       "metadata": { "env": "prod" },
       "expectedVersion": 1,
-      "message": "update timeout"
+      "message": "update timeout",
+      "skipIfUnchanged": false
     }
     ```
   - **Raw JSON** (`Content-Type: application/json` + `?raw=true`): Body is stored directly as `value`; pass metadata via `X-Meow-*` headers.
@@ -88,7 +89,12 @@ All `/v1/*` and `/rpc` endpoints require one of:
     - `X-Meow-Encryption-Meta: <JSON>` (must include `alg`)
     - `X-Meow-Metadata: <JSON>`
     - `X-Meow-Message: <string>`
+    - `X-Meow-Skip-If-Unchanged: true|false`
   - Returns `201` (v1) or `200` (v2+) with `ConfigRecord`.
+  - **Skip unchanged writes** (`skipIfUnchanged`, off by default): if the value, format, content type, `encrypted`, `encryptionMeta` and `metadata` all match the current version, no version is created. The response is `200` with the current `ConfigRecord` plus `unchanged: true`, and `message` is not stored.
+    - Version checks (`expectedVersion`, `If-Match`) still run first.
+    - A deleted key, or one whose R2 object is missing or has the wrong size, is always written.
+    - JSON is compared as serialized, so a different key order counts as a change. E2EE payloads encrypted with a fresh IV always differ.
 - `DELETE /v1/configs/:namespace/:key`
   - Soft-deletes by writing a tombstone version (`deleted: true`).
   - Supports `If-Match`, `X-Meow-Expected-Version`, `X-Meow-Message`.
@@ -107,6 +113,7 @@ All `/v1/*` and `/rpc` endpoints require one of:
   - Query: `?since=0&includeValues=true|false&limit=100` (max `200`).
   - Returns `{ namespace, cursor: number, hasMore: boolean, changes: SyncChangeItem[] }`.
   - When `includeValues=true`, JSON items include `value` and binary items include `binaryBase64`. Deleted keys appear with `deleted: true`.
+  - `valueMissing: true` means the value was requested but its R2 object is gone. The item then has no `value` or `binaryBase64`. It is **not** a delete: keep any local copy. `cursor` still moves past the item, so it is sent again only after the key is written or rolled back.
 - `POST /v1/sync/:namespace/batch`
   - Body:
     ```json
@@ -118,7 +125,36 @@ All `/v1/*` and `/rpc` endpoints require one of:
       ]
     }
     ```
-  - Returns `{ namespace, get: [...], put: [...] }` (per-item errors in `put` do not abort the rest of the batch).
+  - Returns `{ namespace, get: [...], put: [...] }` (per-item errors in `put` do not abort the rest of the batch). `put` items also accept `skipIfUnchanged`.
+
+### Storage Check (`admin` on `:namespace`)
+- `GET /v1/check/:namespace`
+  - Compares every version stored in R2 with the objects that really exist. Read-only.
+  - Returns:
+    ```json
+    {
+      "namespace": "app-prod",
+      "ok": false,
+      "checkedVersions": 12,
+      "storedBlobs": 12,
+      "missing": { "count": 1, "items": [{ "key": "blob.bin", "version": 3, "current": true, "r2Key": "blobs/..." }] },
+      "sizeMismatch": { "count": 0, "items": [] },
+      "orphaned": { "count": 1, "totalBytes": 2048, "items": [{ "r2Key": "blobs/...", "sizeBytes": 2048, "uploadedAt": "2026-12-31T00:00:00.000Z" }] }
+    }
+    ```
+  - `ok` is `false` when anything is missing or has the wrong size. `current: true` marks the live version of a key.
+  - `orphaned` objects belong to no version and only waste space. A very recent one may be a write still in progress.
+  - Counts are complete; each `items` list stops at 100. Content is not re-hashed, so damage that keeps the size is not detected.
+
+### Prune (`admin` on `:namespace`)
+- `POST /v1/prune/:namespace`
+  - Body: `{ "keepVersions"?: 10, "keepDays"?: 30, "dryRun"?: true }` (send at least `{}`). Unknown options are rejected with `400`.
+  - **Permanently** deletes a version only when both are true: it is not among the newest `keepVersions` of its key, and it was replaced more than `keepDays` days ago. Age counts from the replacement, not from creation. The live version is never deleted.
+  - Then deletes R2 objects that no version refers to and that are more than 24 hours old.
+  - `dryRun` is on by default: it deletes nothing and reports what would go. Send `"dryRun": false` to delete.
+  - Returns `{ namespace, dryRun, keepVersions, keepDays, versions: { count, items: [{ key, version, supersededAt }] }, blobs: { count, totalBytes } }`. `items` stops at 100.
+  - Returns `409 STORAGE_DAMAGED` and deletes nothing if the live value of any key is missing from R2. Repair or delete the keys in `details.keys` first.
+  - Delta sync is not affected. A pruned version returns `404` when read or used as a rollback target.
 
 ---
 
@@ -130,13 +166,15 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 |---|---|---|
 | `namespace.list` | `read` | `{}` |
 | `config.get` | `read` | `{ namespace, key, version? }` (binary returned as `binaryBase64`) |
-| `config.set` | `write` | `{ namespace, key, format?, value?, binaryBase64?, contentType?, encrypted?, encryptionMeta?, metadata?, expectedVersion?, message? }` |
+| `config.set` | `write` | `{ namespace, key, format?, value?, binaryBase64?, contentType?, encrypted?, encryptionMeta?, metadata?, expectedVersion?, message?, skipIfUnchanged? }` |
 | `config.delete` | `write` | `{ namespace, key, expectedVersion?, message? }` |
 | `config.list` | `read` | `{ namespace, prefix?, includeDeleted?, limit?, cursor? }` |
 | `config.versions` | `read` | `{ namespace, key, limit? }` |
 | `config.rollback` | `write` | `{ namespace, key, targetVersion, expectedVersion?, message? }` |
 | `sync.pull` | `read` | `{ namespace, since?, includeValues?, limit? }` |
 | `sync.batchGet` | `read` | `{ namespace, keys: string[] }` |
+| `storage.check` | `admin` | `{ namespace }` |
+| `storage.prune` | `admin` | `{ namespace, keepVersions?, keepDays?, dryRun? }` |
 | `token.create` | `admin` on `*` | `{ name, scopes, namespaces, expiresInSeconds? }` |
 | `token.list` | `admin` on `*` | `{}` |
 | `token.revoke` | `admin` on `*` | `{ id }` |
@@ -153,6 +191,7 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `404` | `NOT_FOUND` | `-32004` | Config, version, or token not found |
 | `404` | `METHOD_NOT_FOUND` | `-32601` | Unknown JSON-RPC method |
 | `409` | `VERSION_CONFLICT` | `-32009` | `expectedVersion` mismatch or concurrent write race |
+| `409` | `STORAGE_DAMAGED` | `-32010` | Prune refused because a live value is missing from R2 |
 | `412` | `PRECONDITION_FAILED` | `-32009` | `If-Match` ETag mismatch |
 | `413` | `PAYLOAD_TOO_LARGE` | `-32013` | Payload, request, metadata, or the values of a batch read exceed their [limit](#naming--validation-rules) |
 | `429` | `RATE_LIMITED` | — | More than 1200 requests a minute from one address (`ratelimits` in `wrangler.jsonc`) |

@@ -237,9 +237,51 @@ Response:
 
 On the next sync, pass `since=14`. Only keys modified or deleted after sequence `14` are returned. If `hasMore` is `true`, loop until `hasMore` is `false`.
 
+### Pushing files that may not have changed
+
+Add `X-Meow-Skip-If-Unchanged: true` (or `"skipIfUnchanged": true` in a JSON body) when a machine pushes the same files again and again. If nothing changed, no version is created and the other machines have nothing to pull:
+
+```bash
+curl -X PUT "$MEOWSTATE_URL/v1/configs/dotfiles/shell/aliases.json?raw=true" \
+  -H "Authorization: Bearer $MEOWSTATE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-Meow-Skip-If-Unchanged: true" \
+  --data-binary @./aliases.json
+```
+
+This does not help with E2EE payloads: a fresh IV makes the ciphertext different every time.
+
+### When a change has `valueMissing: true`
+
+The server still knows the key but its stored value is gone. Keep your local copy; this is not a delete. To repair the key, write it again from a machine that still has it, or roll back to a version that is intact. Either one creates a new version, so every machine receives it on its next sync.
+
+To find every affected key, run a check with an `admin` token:
+
+```bash
+curl "$MEOWSTATE_URL/v1/check/dotfiles" \
+  -H "Authorization: Bearer $MEOWSTATE_TOKEN"
+```
+
 ---
 
-## 6. Using JSON-RPC 2.0 & Coding Agents
+## 6. Cleaning Up Old Versions
+
+Every write keeps the previous version, so storage only grows. With an `admin` token, first see what a cleanup would remove:
+
+```bash
+curl -X POST "$MEOWSTATE_URL/v1/prune/dotfiles" \
+  -H "Authorization: Bearer $MEOWSTATE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "keepVersions": 10, "keepDays": 30 }'
+```
+
+This keeps the newest 10 versions of each key, plus every version that was still live within the last 30 days. If the report looks right, send the same request with `"dryRun": false`.
+
+Deleted versions cannot be restored. Restoring D1 to an earlier time does not help either: the rows come back, but their R2 objects do not.
+
+---
+
+## 7. Using JSON-RPC 2.0 & Coding Agents
 
 For scripts and AI agents, `POST /rpc` lets you batch multiple reads/writes into a single HTTP round-trip:
 
@@ -257,7 +299,7 @@ To wire MeowState directly into **Claude Code, Cursor, Codex, Antigravity, or Ge
 
 ---
 
-## 7. Admin Page
+## 8. Admin Page
 
 Open the address of your Worker in a browser (local dev: `http://localhost:8787`) and log in with `ADMIN_MASTER_KEY`. There you can:
 

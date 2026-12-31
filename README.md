@@ -23,6 +23,8 @@ Cloudflare Worker (Hono + Web Crypto)
 - **Scoped API Tokens & RBAC**: Bootstrap with `ADMIN_MASTER_KEY`, then mint scoped tokens (`read`, `write`, `admin`) restricted to specific namespaces (`*`, `app-prod`, `agent/*`), with optional expiration and instant revocation.
 - **Immutable Versioning & Optimistic Locking**: Full version history per key, CAS conflict protection via `expectedVersion` / `If-Match` (`409 Conflict` / `412 Precondition Failed`), conditional caching via `If-None-Match` (`304 Not Modified`), and non-destructive `rollback` (creates version `N+1`).
 - **Incremental Delta Sync (`/v1/sync/:namespace`)**: Pull changes since a monotonic sequence cursor (`since=<seq>`), including soft-delete tombstones (`deleted: true`).
+- **Storage Check (`/v1/check/:namespace`)**: Find values whose R2 object is missing or damaged, and orphaned objects that only take up space.
+- **Prune (`/v1/prune/:namespace`)**: Remove old versions and orphaned objects under a keep-N-versions plus keep-X-days policy. Dry run by default.
 - **JSON-RPC 2.0 (`/rpc`)**: Full spec support including batch requests (up to 50 calls), base64 binary transport, and standard error codes.
 - **Optional End-to-End Encryption (Zero-Knowledge)**: Clients can encrypt payloads locally and store opaque ciphertext/binary alongside encryption metadata (`encrypted`, `encryptionMeta: { alg, iv, keyId, salt, kdf }`) — the server never sees decryption keys.
 
@@ -170,7 +172,7 @@ curl -X POST http://localhost:8787/v1/sync/agent-prod/batch \
 
 ### 4. JSON-RPC 2.0 (`POST /rpc`)
 
-Supported methods: `config.get`, `config.set`, `config.delete`, `config.list`, `config.versions`, `config.rollback`, `sync.pull`, `sync.batchGet`, `token.create`, `token.list`, `token.revoke`.
+Supported methods: `config.get`, `config.set`, `config.delete`, `config.list`, `config.versions`, `config.rollback`, `sync.pull`, `sync.batchGet`, `storage.check`, `storage.prune`, `token.create`, `token.list`, `token.revoke`.
 
 ```bash
 curl -X POST http://localhost:8787/rpc \
@@ -186,7 +188,7 @@ curl -X POST http://localhost:8787/rpc \
 
 ## Documentation & Coding Agent Prompt
 
-- [Admin page](./docs/USAGE_GUIDE.md#7-admin-page) — manage configs, versions and tokens in the browser, at the address of your Worker.
+- [Admin page](./docs/USAGE_GUIDE.md#8-admin-page) — manage configs, versions and tokens in the browser, at the address of your Worker.
 - [docs/CLI.md](./docs/CLI.md) — `meowstate`, a command-line tool that backs up and syncs any folder, encrypted on your machine.
 - [docs/USAGE_GUIDE.md](./docs/USAGE_GUIDE.md) — Step-by-step guide covering `ADMIN_MASTER_KEY`, scoped token lifecycle, JSON/Binary syncing, client-side E2EE, and delta sync workflows.
 - [docs/API.md](./docs/API.md) — Complete reference for REST endpoints, binary streaming, headers, E2EE conventions, delta sync, JSON-RPC 2.0, and error codes.

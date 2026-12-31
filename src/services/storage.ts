@@ -55,6 +55,18 @@ interface VersionRow {
   created_by: string;
 }
 
+/** True when another writer took the same version first, so D1 rolled the whole batch back. */
+function isVersionRace(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('UNIQUE constraint failed');
+}
+
+function toCommitError(err: unknown): unknown {
+  return isVersionRace(err)
+    ? Errors.conflict('Concurrent write conflict; please retry with latest version')
+    : err;
+}
+
 function getInlineThreshold(env: AppBindings): number {
   const parsed = Number(env.INLINE_THRESHOLD_BYTES ?? '65536');
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 65536;
@@ -195,10 +207,27 @@ export interface PutConfigInput {
   expectedVersion?: number;
   ifMatch?: string;
   message?: string;
+  /** Return the current version instead of creating a new one when nothing would change. */
+  skipIfUnchanged?: boolean;
   actorId: string;
 }
 
-export async function putConfig(env: AppBindings, input: PutConfigInput): Promise<ConfigRecord> {
+export interface PutConfigResult extends ConfigRecord {
+  /** Set when `skipIfUnchanged` applied and no version was created. */
+  unchanged?: true;
+}
+
+/** Whether the stored value of an R2-backed row can still be read. */
+async function hasIntactBlob(env: AppBindings, row: ConfigRow): Promise<boolean> {
+  if (row.storage_type !== 'r2') return true;
+  const blob = row.r2_key ? await env.BUCKET.head(row.r2_key) : null;
+  return blob?.size === row.size_bytes;
+}
+
+export async function putConfig(
+  env: AppBindings,
+  input: PutConfigInput,
+): Promise<PutConfigResult> {
   const maxBytes = getMaxPayloadBytes(env);
   const inlineThreshold = getInlineThreshold(env);
 
@@ -240,6 +269,24 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
 
   const nextVersion = (existing?.current_version ?? 0) + 1;
   const checksum = await sha256Hex(rawBytes);
+  const encryptedFlag = input.encrypted ? 1 : 0;
+
+  if (
+    input.skipIfUnchanged &&
+    existing &&
+    existing.deleted === 0 &&
+    existing.checksum_sha256 === checksum &&
+    existing.format === input.format &&
+    existing.content_type === contentType &&
+    existing.encrypted === encryptedFlag &&
+    existing.encryption_meta === encryptionMetaJson &&
+    existing.metadata === metadataJson &&
+    // Writing the same value again is how a lost blob gets repaired, so never skip that
+    (await hasIntactBlob(env, existing))
+  ) {
+    return { ...mapConfigRow(existing), unchanged: true };
+  }
+
   const etag = formatEtag(nextVersion, checksum);
   const nowIso = new Date().toISOString();
 
@@ -252,6 +299,8 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
     const keyHash = await sha256Hex(input.key);
     r2Key = `blobs/${input.namespace}/${keyHash}/v${nextVersion}-${crypto.randomUUID()}`;
     await env.BUCKET.put(r2Key, rawBytes, {
+      // R2 rejects the upload if the bytes it received do not match
+      sha256: checksum,
       httpMetadata: {
         contentType,
       },
@@ -264,8 +313,6 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
       },
     });
   }
-
-  const encryptedFlag = input.encrypted ? 1 : 0;
 
   try {
     const insertVersionStmt = env.DB.prepare(
@@ -367,15 +414,13 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
       updatedBy: input.actorId,
     };
   } catch (err) {
-    // Clean up orphaned R2 object if D1 commit failed (e.g. concurrent version race)
-    if (r2Key) {
+    // Only a lost version race proves the batch rolled back and nothing references this blob.
+    // Any other error may arrive after D1 committed (e.g. lost response), so keep the blob:
+    // an orphan only wastes space, a missing blob loses the config
+    if (r2Key && isVersionRace(err)) {
       await env.BUCKET.delete(r2Key).catch(() => {});
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('UNIQUE constraint failed')) {
-      throw Errors.conflict('Concurrent write conflict; please retry with latest version');
-    }
-    throw err;
+    throw toCommitError(err);
   }
 }
 
@@ -568,7 +613,9 @@ export async function deleteConfig(
     input.key,
   );
 
-  const results = await env.DB.batch([insertVersionStmt, updateConfigStmt]);
+  const results = await env.DB.batch([insertVersionStmt, updateConfigStmt]).catch((err) => {
+    throw toCommitError(err);
+  });
   const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
 
   return {
@@ -710,12 +757,18 @@ export async function rollbackConfig(
   const nowIso = new Date().toISOString();
   const commitMessage = input.message ?? `Rollback to v${input.targetVersion}`;
 
+  // Reading the checksum again inside the batch makes it fail if a prune removed the target in the
+  // meantime (NULL is not allowed here), so a rollback can never point at a deleted blob
   const insertVersionStmt = env.DB.prepare(
     `INSERT INTO config_versions (
       namespace, key, version, operation, format, content_type,
       storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
       encrypted, encryption_meta, metadata, commit_message, created_at, created_by
-    ) VALUES (?, ?, ?, 'rollback', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (
+      ?, ?, ?, 'rollback', ?, ?, ?, ?, ?, ?,
+      (SELECT checksum_sha256 FROM config_versions WHERE namespace = ? AND key = ? AND version = ?),
+      ?, ?, ?, ?, ?, ?, ?
+    )
     RETURNING seq`,
   ).bind(
     input.namespace,
@@ -727,7 +780,9 @@ export async function rollbackConfig(
     target.inline_data,
     target.r2_key,
     target.size_bytes,
-    target.checksum_sha256,
+    input.namespace,
+    input.key,
+    input.targetVersion,
     etag,
     target.encrypted,
     target.encryption_meta,
@@ -786,7 +841,14 @@ export async function rollbackConfig(
     input.actorId,
   );
 
-  const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]);
+  const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]).catch((err) => {
+    if (String(err).includes('NOT NULL constraint failed: config_versions.checksum_sha256')) {
+      throw Errors.notFound(
+        `Version ${input.targetVersion} of '${input.namespace}/${input.key}' was pruned`,
+      );
+    }
+    throw toCommitError(err);
+  });
   const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
 
   return {
@@ -814,6 +876,8 @@ export async function rollbackConfig(
 export interface SyncChangeItem extends ConfigRecord {
   value?: unknown;
   binaryBase64?: string;
+  /** Set when values were requested but the backing R2 object is gone. */
+  valueMissing?: true;
 }
 
 export async function pullSync(
@@ -859,6 +923,9 @@ export async function pullSync(
             const buf = new Uint8Array(await obj.arrayBuffer());
             item.binaryBase64 = encodeBase64(buf);
           }
+        } else {
+          // Flag instead of throwing: one lost blob must not block the whole namespace
+          item.valueMissing = true;
         }
       }
     }

@@ -1,8 +1,24 @@
 import { createExecutionContext, env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import app from '../src/index';
+import { checkNamespaceBlobs, type BlobCheckReport } from '../src/services/check';
+import { pruneNamespace, type PruneReport } from '../src/services/prune';
+import {
+  deleteConfig,
+  getConfig,
+  listVersions,
+  putConfig,
+  rollbackConfig,
+} from '../src/services/storage';
+import type { AppBindings } from '../src/types';
 
 const MASTER_KEY = 'test-master-secret-key';
+
+/** Bindings whose D1 `batch` is replaced, to simulate failures around the commit. */
+function envWithBatch(batch: (statements: D1PreparedStatement[]) => Promise<never>): AppBindings {
+  const db = { prepare: (sql: string) => env.DB.prepare(sql), batch };
+  return { ...env, DB: db as unknown as D1Database };
+}
 
 function authHeaders(token = MASTER_KEY, extra: Record<string, string> = {}): HeadersInit {
   return {
@@ -296,6 +312,83 @@ describe('MeowState Serverless Config Sync', () => {
     });
   });
 
+  describe('R2 blob cleanup when a write fails', () => {
+    const write = (key: string, text: string) => ({
+      namespace: 'blob-safety',
+      key,
+      format: 'binary' as const,
+      binaryBytes: new TextEncoder().encode(text),
+      actorId: 'test',
+    });
+
+    it('keeps the blob when D1 commits but its response is lost', async () => {
+      const lostResponse = envWithBatch(async (statements) => {
+        await env.DB.batch(statements);
+        throw new Error('D1_ERROR: Network connection lost.');
+      });
+
+      await expect(putConfig(lostResponse, write('lost.bin', 'committed'))).rejects.toThrow(
+        'Network connection lost',
+      );
+
+      const res = await SELF.fetch('http://localhost/v1/configs/blob-safety/lost.bin', {
+        headers: authHeaders(),
+      });
+      const body = await res.text();
+      expect(res.status).toBe(200);
+      expect(body).toBe('committed');
+    });
+
+    it('returns a conflict and removes only the losing blob on a version race', async () => {
+      const losesRace = envWithBatch(async (statements) => {
+        await putConfig(env, write('race.bin', 'winner'));
+        await env.DB.batch(statements);
+        throw new Error('expected the losing batch to be rejected');
+      });
+
+      await expect(putConfig(losesRace, write('race.bin', 'loser'))).rejects.toMatchObject({
+        status: 409,
+        code: 'VERSION_CONFLICT',
+      });
+
+      const blobs = await env.BUCKET.list({ prefix: 'blobs/blob-safety/' });
+      expect(blobs.objects.length).toBe(1);
+
+      const res = await SELF.fetch('http://localhost/v1/configs/blob-safety/race.bin', {
+        headers: authHeaders(),
+      });
+      const body = await res.text();
+      expect(res.status).toBe(200);
+      expect(body).toBe('winner');
+    });
+  });
+
+  describe('Version races on delete and rollback', () => {
+    const target = { namespace: 'race-ns', key: 'settings', actorId: 'test' };
+    const write = (n: number) => putConfig(env, { ...target, format: 'json', jsonValue: { n } });
+
+    /** Another writer commits version 2 just before this operation's own batch runs. */
+    const losesRace = () =>
+      envWithBatch(async (statements) => {
+        await write(2);
+        await env.DB.batch(statements);
+        throw new Error('expected the losing batch to be rejected');
+      });
+
+    it.each([
+      ['delete', () => deleteConfig(losesRace(), target)],
+      ['rollback', () => rollbackConfig(losesRace(), { ...target, targetVersion: 1 })],
+    ])('returns a conflict and keeps the winning write when %s loses', async (_name, operation) => {
+      await write(1);
+
+      await expect(operation()).rejects.toMatchObject({ status: 409, code: 'VERSION_CONFLICT' });
+
+      const current = await getConfig(env, target.namespace, target.key);
+      expect(current?.record.version).toBe(2);
+      expect(current?.jsonValue).toEqual({ n: 2 });
+    });
+  });
+
   describe('Delta Sync & Tombstones', () => {
     it('tracks incremental changes including soft-deletes via sequence cursor', async () => {
       // Initial push of 2 keys
@@ -473,6 +566,421 @@ describe('MeowState Serverless Config Sync', () => {
       };
       expect(await list('a_b/')).toEqual(['a_b/1']);
       expect(await list(`${long}/`)).toEqual([`${long}/4`]);
+    });
+  });
+
+  describe('Missing and damaged blobs', () => {
+    const put = (namespace: string, key: string, text: string) =>
+      putConfig(env, {
+        namespace,
+        key,
+        format: 'binary',
+        binaryBytes: new TextEncoder().encode(text),
+        actorId: 'test',
+      });
+    const blobKeyOf = async (namespace: string, key: string, version = 1) => {
+      const row = await env.DB.prepare(
+        'SELECT r2_key FROM config_versions WHERE namespace = ? AND key = ? AND version = ?',
+      )
+        .bind(namespace, key, version)
+        .first<{ r2_key: string }>();
+      return row!.r2_key;
+    };
+
+    it('has R2 verify the SHA-256 of an upload', async () => {
+      const record = await put('hash-ns', 'a.bin', 'payload');
+      const object = await env.BUCKET.head(await blobKeyOf('hash-ns', 'a.bin'));
+      expect(object?.checksums.toJSON().sha256).toBe(record.checksum);
+    });
+
+    it('flags a lost value during sync without blocking the other keys', async () => {
+      await put('lost-ns', 'gone.bin', 'gone');
+      await put('lost-ns', 'kept.bin', 'kept');
+      await env.BUCKET.delete(await blobKeyOf('lost-ns', 'gone.bin'));
+
+      const pull = async (query: string) => {
+        const res = await SELF.fetch(`http://localhost/v1/sync/lost-ns?${query}`, {
+          headers: authHeaders(),
+        });
+        expect(res.status).toBe(200);
+        return ((await res.json()) as { changes: Array<Record<string, unknown>> }).changes;
+      };
+
+      const [gone, kept] = await pull('since=0&includeValues=true');
+      expect(gone).toMatchObject({ key: 'gone.bin', deleted: false, valueMissing: true });
+      expect(gone).not.toHaveProperty('binaryBase64');
+      expect(kept).toMatchObject({ key: 'kept.bin', binaryBase64: btoa('kept') });
+      expect(kept).not.toHaveProperty('valueMissing');
+
+      // Without values nothing is read from R2, so nothing is claimed about it
+      const [metadataOnly] = await pull('since=0');
+      expect(metadataOnly).not.toHaveProperty('valueMissing');
+    });
+
+    it('reports missing, damaged and orphaned blobs per namespace', async () => {
+      const check = async () => {
+        const res = await SELF.fetch('http://localhost/v1/check/check-ns', {
+          headers: authHeaders(),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as BlobCheckReport;
+      };
+
+      await put('check-ns', 'old.bin', 'v1');
+      await put('check-ns', 'old.bin', 'v2');
+      await put('check-ns', 'damaged.bin', 'full content');
+      await put('check-ns', 'shared.bin', 'v1');
+      // Rollback reuses the v1 blob, so two versions refer to one object
+      await rollbackConfig(env, {
+        namespace: 'check-ns',
+        key: 'shared.bin',
+        targetVersion: 1,
+        actorId: 'test',
+      });
+      // A namespace that only shares the name prefix must not leak into the report
+      await put('check-ns-2', 'other.bin', 'other');
+
+      expect(await check()).toMatchObject({
+        ok: true,
+        checkedVersions: 5,
+        storedBlobs: 4,
+        missing: { count: 0 },
+        sizeMismatch: { count: 0 },
+        orphaned: { count: 0 },
+      });
+
+      // An orphan alone is harmless
+      await env.BUCKET.put('blobs/check-ns/orphan', 'abc');
+      expect(await check()).toMatchObject({
+        ok: true,
+        orphaned: { count: 1, totalBytes: 3, items: [{ r2Key: 'blobs/check-ns/orphan' }] },
+      });
+
+      await env.BUCKET.delete(await blobKeyOf('check-ns', 'old.bin', 1));
+      await env.BUCKET.delete(await blobKeyOf('check-ns', 'shared.bin', 1));
+      await env.BUCKET.put(await blobKeyOf('check-ns', 'damaged.bin'), 'cut');
+
+      const broken = await check();
+      expect(broken.ok).toBe(false);
+      expect(broken.missing.count).toBe(3);
+      expect(broken.missing.items).toMatchObject([
+        { key: 'old.bin', version: 1, current: false },
+        { key: 'shared.bin', version: 1, current: false },
+        { key: 'shared.bin', version: 2, current: true },
+      ]);
+      expect(broken.sizeMismatch).toMatchObject({
+        count: 1,
+        items: [{ key: 'damaged.bin', current: true, expectedBytes: 12, actualBytes: 3 }],
+      });
+    });
+
+    it('follows every page of the R2 listing', async () => {
+      for (const key of ['a.bin', 'b.bin', 'c.bin']) await put('pages-ns', key, key);
+      const bucket = {
+        list: (options: R2ListOptions) => env.BUCKET.list({ ...options, limit: 1 }),
+      };
+
+      const report = await checkNamespaceBlobs(
+        { ...env, BUCKET: bucket as unknown as R2Bucket },
+        'pages-ns',
+      );
+      expect(report).toMatchObject({ ok: true, checkedVersions: 3, storedBlobs: 3 });
+    });
+
+    it('requires admin on the namespace, over both REST and RPC', async () => {
+      const tokenFor = async (scope: string, namespace: string) => {
+        const res = await SELF.fetch('http://localhost/v1/tokens', {
+          method: 'POST',
+          headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ name: 'check', scopes: [scope], namespaces: [namespace] }),
+        });
+        return ((await res.json()) as { token: string }).token;
+      };
+      const call = async (token: string) => {
+        const rest = await SELF.fetch('http://localhost/v1/check/acl-ns', {
+          headers: authHeaders(token),
+        });
+        await rest.text();
+        const rpc = await SELF.fetch('http://localhost/rpc', {
+          method: 'POST',
+          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'storage.check',
+            params: { namespace: 'acl-ns' },
+          }),
+        });
+        const body = (await rpc.json()) as { result?: BlobCheckReport; error?: { code: number } };
+        return [rest.status, body.error?.code ?? body.result?.ok];
+      };
+
+      expect(await call(await tokenFor('write', 'acl-ns'))).toEqual([403, -32003]);
+      expect(await call(await tokenFor('admin', 'other-ns'))).toEqual([403, -32003]);
+      expect(await call(await tokenFor('admin', 'acl-ns'))).toEqual([200, true]);
+    });
+  });
+
+  describe('skipIfUnchanged', () => {
+    const target = { namespace: 'skip-ns', key: 'settings', actorId: 'test' };
+    const base = { ...target, format: 'json' as const, jsonValue: { a: 1 }, metadata: { env: 'prod' } };
+    const skip = { skipIfUnchanged: true };
+
+    it('keeps version and seq when nothing changed, and is off by default', async () => {
+      const first = await putConfig(env, base);
+      const again = await putConfig(env, { ...base, ...skip, message: 'same content' });
+      expect(again).toEqual({ ...first, unchanged: true });
+
+      const byDefault = await putConfig(env, base);
+      expect(byDefault.version).toBe(2);
+      expect(byDefault).not.toHaveProperty('unchanged');
+    });
+
+    it.each([
+      ['value', { jsonValue: { a: 2 } }],
+      ['content type', { contentType: 'application/vnd.meow+json' }],
+      ['encrypted flag', { encrypted: true }],
+      ['encryption metadata', { encryptionMeta: { alg: 'AES-256-GCM' } }],
+      ['metadata', { metadata: { env: 'dev' } }],
+      ['format', { format: 'binary' as const, binaryBytes: new TextEncoder().encode('{"a":1}'), contentType: 'application/json' }],
+    ])('writes a new version when the %s changed', async (_name, change) => {
+      await putConfig(env, base);
+      const second = await putConfig(env, { ...base, ...change, ...skip });
+      expect(second.version).toBe(2);
+      expect(second).not.toHaveProperty('unchanged');
+    });
+
+    it('still enforces optimistic locking and restores deleted keys', async () => {
+      await putConfig(env, base);
+      await expect(
+        putConfig(env, { ...base, ...skip, expectedVersion: 0 }),
+      ).rejects.toMatchObject({ status: 409 });
+
+      await deleteConfig(env, target);
+      const restored = await putConfig(env, { ...base, ...skip });
+      expect(restored).toMatchObject({ version: 3, deleted: false });
+      expect(restored).not.toHaveProperty('unchanged');
+    });
+
+    it('skips an intact blob but rewrites a missing or damaged one', async () => {
+      const blob = { ...target, format: 'binary' as const, binaryBytes: new Uint8Array([1, 2, 3]) };
+      const only = async () => (await env.BUCKET.list({ prefix: 'blobs/skip-ns/' })).objects;
+
+      await putConfig(env, blob);
+      expect((await putConfig(env, { ...blob, ...skip })).unchanged).toBe(true);
+      expect(await only()).toHaveLength(1);
+
+      await env.BUCKET.delete((await only())[0]!.key);
+      expect((await putConfig(env, { ...blob, ...skip })).version).toBe(2);
+
+      await env.BUCKET.put((await only())[0]!.key, 'x');
+      expect((await putConfig(env, { ...blob, ...skip })).version).toBe(3);
+    });
+
+    it('is available on every write endpoint', async () => {
+      const url = 'http://localhost/v1/configs/skip-api';
+      const send = async (path: string, method: string, type: string, body: string, header = false) => {
+        const res = await SELF.fetch(path, {
+          method,
+          headers: authHeaders(MASTER_KEY, {
+            'Content-Type': type,
+            ...(header ? { 'X-Meow-Skip-If-Unchanged': 'true' } : {}),
+          }),
+          body,
+        });
+        return { status: res.status, body: (await res.json()) as any };
+      };
+      const json = 'application/json';
+      const unchanged = { status: 200, body: { version: 1, unchanged: true } };
+
+      const envelope = JSON.stringify({ value: { a: 1 }, skipIfUnchanged: true });
+      expect((await send(`${url}/env`, 'PUT', json, envelope)).status).toBe(201);
+      expect(await send(`${url}/env`, 'PUT', json, envelope)).toMatchObject(unchanged);
+
+      expect((await send(`${url}/raw?raw=true`, 'PUT', json, '{"a":1}', true)).status).toBe(201);
+      expect(await send(`${url}/raw?raw=true`, 'PUT', json, '{"a":1}', true)).toMatchObject(unchanged);
+
+      const octet = 'application/octet-stream';
+      expect((await send(`${url}/bin`, 'PUT', octet, 'bytes', true)).status).toBe(201);
+      expect(await send(`${url}/bin`, 'PUT', octet, 'bytes', true)).toMatchObject(unchanged);
+
+      const batch = JSON.stringify({ put: [{ key: 'env', value: { a: 1 }, skipIfUnchanged: true }] });
+      expect(
+        (await send('http://localhost/v1/sync/skip-api/batch', 'POST', json, batch)).body.put,
+      ).toMatchObject([{ ok: true, version: 1, unchanged: true }]);
+
+      const rpc = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'config.set',
+        params: { namespace: 'skip-api', key: 'env', value: { a: 1 }, skipIfUnchanged: true },
+      });
+      expect((await send('http://localhost/rpc', 'POST', json, rpc)).body.result).toMatchObject({
+        version: 1,
+        unchanged: true,
+      });
+    });
+  });
+
+  describe('Pruning old versions and orphaned blobs', () => {
+    const ns = 'prune-ns';
+    const DAY = 24 * 60 * 60 * 1000;
+    /** Uploads are stamped with the real time, so the prune itself runs two days later. */
+    const now = new Date(Date.now() + 2 * DAY);
+    const policy = { keepVersions: 2, keepDays: 30, dryRun: false };
+
+    /** Writes one binary version per entry, each created that many days before `now`. */
+    const seed = async (key: string, daysAgo: number[]) => {
+      for (const days of daysAgo) {
+        const { version } = await putConfig(env, {
+          namespace: ns,
+          key,
+          format: 'binary',
+          binaryBytes: new TextEncoder().encode(`${key} ${days} days ago`),
+          actorId: 'test',
+        });
+        await env.DB.prepare(
+          'UPDATE config_versions SET created_at = ? WHERE namespace = ? AND key = ? AND version = ?',
+        )
+          .bind(new Date(now.getTime() - days * DAY).toISOString(), ns, key, version)
+          .run();
+      }
+    };
+    const versionsOf = async (key: string) =>
+      (await listVersions(env, ns, key)).map((v) => v.version);
+    const blobCount = async () =>
+      (await env.BUCKET.list({ prefix: `blobs/${ns}/` })).objects.length;
+    const readText = async (key: string) => (await getConfig(env, ns, key))?.r2Object?.text();
+    const rollbackToV1 = (key: string, bindings: AppBindings = env) =>
+      rollbackConfig(bindings, { namespace: ns, key, targetVersion: 1, actorId: 'test' });
+    const envWithList = (list: (options?: R2ListOptions) => Promise<R2Objects>): AppBindings => {
+      const bucket = { list, delete: (keys: string | string[]) => env.BUCKET.delete(keys) };
+      return { ...env, BUCKET: bucket as unknown as R2Bucket };
+    };
+
+    it('counts age from when a version was replaced, and always keeps the newest ones', async () => {
+      // v2 is 90 days old but was live until 10 days ago, so a burst of writes cannot push it out
+      await seed('burst.bin', [100, 90, 10, 9, 8, 7]);
+      // Everything is ancient, yet the last two stay
+      await seed('ancient.bin', [400, 300, 200]);
+
+      const planned = await pruneNamespace(env, ns, { ...policy, dryRun: true }, now);
+      expect(planned).toMatchObject({ dryRun: true, versions: { count: 2 }, blobs: { count: 2 } });
+      expect(await versionsOf('burst.bin')).toHaveLength(6);
+      expect(await blobCount()).toBe(9);
+
+      const done = await pruneNamespace(env, ns, policy, now);
+      expect(done).toEqual({ ...planned, dryRun: false });
+      expect(done.versions.items).toMatchObject([
+        { key: 'burst.bin', version: 1 },
+        { key: 'ancient.bin', version: 1 },
+      ]);
+      expect(await versionsOf('burst.bin')).toEqual([6, 5, 4, 3, 2]);
+      expect(await versionsOf('ancient.bin')).toEqual([3, 2]);
+      expect(await blobCount()).toBe(7);
+      expect(await readText('ancient.bin')).toBe('ancient.bin 200 days ago');
+      expect(await checkNamespaceBlobs(env, ns)).toMatchObject({ ok: true, orphaned: { count: 0 } });
+
+      // A second run has nothing left to do, and numbering continues
+      expect(await pruneNamespace(env, ns, policy, now)).toMatchObject({
+        versions: { count: 0 },
+        blobs: { count: 0 },
+      });
+      await seed('ancient.bin', [1]);
+      expect(await versionsOf('ancient.bin')).toEqual([4, 3, 2]);
+    });
+
+    it('keeps a blob that a rollback starts to share during the prune', async () => {
+      await seed('shared.bin', [100, 90, 80]);
+      const racing = envWithList(async (options) => {
+        await rollbackToV1('shared.bin');
+        return env.BUCKET.list(options);
+      });
+
+      await pruneNamespace(racing, ns, policy, now);
+      expect(await versionsOf('shared.bin')).toEqual([4, 3]);
+      expect(await readText('shared.bin')).toBe('shared.bin 100 days ago');
+      expect(await checkNamespaceBlobs(env, ns)).toMatchObject({ ok: true });
+    });
+
+    it('fails a rollback whose target is pruned before it commits', async () => {
+      await seed('target.bin', [100, 90, 80]);
+      const racing = envWithBatch(async (statements) => {
+        await pruneNamespace(env, ns, policy, now);
+        await env.DB.batch(statements);
+        throw new Error('expected the rollback to be rejected');
+      });
+
+      await expect(rollbackToV1('target.bin', racing)).rejects.toMatchObject({ status: 404 });
+      expect(await versionsOf('target.bin')).toEqual([3, 2]);
+      expect(await readText('target.bin')).toBe('target.bin 80 days ago');
+    });
+
+    it('removes orphans only once they are a day old', async () => {
+      await env.BUCKET.put(`blobs/${ns}/orphan`, 'abc');
+      await env.BUCKET.put(`blobs/${ns}-2/orphan`, 'other namespace');
+
+      expect((await pruneNamespace(env, ns, policy)).blobs.count).toBe(0);
+      expect(await blobCount()).toBe(1);
+      expect((await pruneNamespace(env, ns, policy, now)).blobs).toEqual({ count: 1, totalBytes: 3 });
+      expect(await blobCount()).toBe(0);
+      expect(await env.BUCKET.head(`blobs/${ns}-2/orphan`)).not.toBeNull();
+    });
+
+    it('deletes nothing when R2 cannot be listed or a live value is lost', async () => {
+      await seed('a.bin', [100, 90, 80]);
+      const unlistable = envWithList(() => Promise.reject(new Error('list failed')));
+      await expect(pruneNamespace(unlistable, ns, policy, now)).rejects.toThrow('list failed');
+
+      const live = await env.DB.prepare('SELECT r2_key FROM configs WHERE namespace = ?')
+        .bind(ns)
+        .first<{ r2_key: string }>();
+      await env.BUCKET.delete(live!.r2_key);
+      await expect(pruneNamespace(env, ns, policy, now)).rejects.toMatchObject({
+        status: 409,
+        code: 'STORAGE_DAMAGED',
+        details: { keys: ['a.bin'] },
+      });
+
+      expect(await versionsOf('a.bin')).toEqual([3, 2, 1]);
+      expect(await blobCount()).toBe(2);
+    });
+
+    it('is a dry run by default, rejects unknown options and requires admin', async () => {
+      await seed('api.bin', [100, 90, 80]);
+      const post = async (path: string, body: unknown, token = MASTER_KEY) => {
+        const res = await SELF.fetch(`http://localhost${path}`, {
+          method: 'POST',
+          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, body: (await res.json()) as any };
+      };
+      const url = `/v1/prune/${ns}`;
+      const rpc = async (params: object, token?: string) =>
+        (await post('/rpc', { jsonrpc: '2.0', id: 1, method: 'storage.prune', params }, token)).body;
+
+      const defaults = (await post(url, {})).body as PruneReport;
+      expect(defaults).toMatchObject({ dryRun: true, keepVersions: 10, keepDays: 30 });
+      expect((await post(url, { keepVersions: 1 })).body.versions.count).toBe(2);
+      expect((await rpc({ namespace: ns, keepVersions: 1 })).result.versions.count).toBe(2);
+
+      expect((await post(url, { keepDay: 365, dryRun: false })).status).toBe(400);
+      expect((await post(url, { keepVersions: 0, dryRun: false })).status).toBe(400);
+      expect((await rpc({ namespace: ns, keepDay: 365, dryRun: false })).error.code).toBe(-32602);
+
+      const writer = { name: 'w', scopes: ['write'], namespaces: [ns] };
+      const { token } = (await post('/v1/tokens', writer)).body;
+      const everything = { keepVersions: 1, dryRun: false };
+      expect((await post(url, everything, token)).status).toBe(403);
+      expect((await rpc({ namespace: ns, ...everything }, token)).error.code).toBe(-32003);
+      expect(await versionsOf('api.bin')).toEqual([3, 2, 1]);
+
+      expect((await post(url, everything)).body).toMatchObject({
+        dryRun: false,
+        versions: { count: 2 },
+      });
+      expect(await versionsOf('api.bin')).toEqual([3]);
     });
   });
 

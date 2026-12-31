@@ -7,6 +7,7 @@ import {
   boundedArray,
   createTokenSchema,
   encryptionMetaSchema,
+  pruneSchema,
   validationDetails,
 } from '../lib/validation';
 import {
@@ -17,6 +18,8 @@ import {
   listScopedTokens,
   revokeScopedToken,
 } from '../services/auth';
+import { checkNamespaceBlobs } from '../services/check';
+import { pruneNamespace } from '../services/prune';
 import {
   deleteConfig,
   getConfig,
@@ -75,6 +78,7 @@ const rpcSetSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).nullable().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
+  skipIfUnchanged: z.boolean().optional(),
 });
 
 const rpcDeleteSchema = z.object({
@@ -116,6 +120,14 @@ const rpcSyncPullSchema = z.object({
 const rpcSyncBatchGetSchema = z.object({
   namespace: z.string(),
   keys: boundedArray(z.string().min(1).max(256), 0, 100),
+});
+
+const rpcStorageCheckSchema = z.object({
+  namespace: z.string(),
+});
+
+const rpcStoragePruneSchema = pruneSchema.extend({
+  namespace: z.string(),
 });
 
 const rpcTokenRevokeSchema = z.object({
@@ -194,6 +206,7 @@ async function dispatchMethod(
         metadata: p.metadata,
         expectedVersion: p.expectedVersion,
         message: p.message,
+        skipIfUnchanged: p.skipIfUnchanged,
         actorId: principal.id,
       });
     }
@@ -286,6 +299,22 @@ async function dispatchMethod(
         }
       }
       return { namespace, items };
+    }
+
+    case 'storage.check': {
+      const p = parseParams(rpcStorageCheckSchema, params);
+      const namespace = assertValidNamespace(p.namespace);
+      assertPermission(principal, 'admin', namespace);
+
+      return checkNamespaceBlobs(env, namespace);
+    }
+
+    case 'storage.prune': {
+      const { namespace: rawNamespace, ...options } = parseParams(rpcStoragePruneSchema, params);
+      const namespace = assertValidNamespace(rawNamespace);
+      assertPermission(principal, 'admin', namespace);
+
+      return pruneNamespace(env, namespace, options);
     }
 
     case 'token.create': {
