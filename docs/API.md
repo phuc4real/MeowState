@@ -101,6 +101,7 @@ All `/v1/*` and `/rpc` endpoints require one of:
   - Query: `?since=0&includeValues=true|false&limit=100` (max `200`).
   - Returns `{ namespace, cursor: number, hasMore: boolean, changes: SyncChangeItem[] }`.
   - When `includeValues=true`, JSON items include `value` and binary items include `binaryBase64`. Deleted keys appear with `deleted: true`.
+  - `valueMissing: true` means the value was requested but its R2 object is gone. The item then has no `value` or `binaryBase64`. It is **not** a delete: keep any local copy. `cursor` still moves past the item, so it is sent again only after the key is written or rolled back.
 - `POST /v1/sync/:namespace/batch`
   - Body:
     ```json
@@ -113,6 +114,25 @@ All `/v1/*` and `/rpc` endpoints require one of:
     }
     ```
   - Returns `{ namespace, get: [...], put: [...] }` (per-item errors in `put` do not abort the rest of the batch).
+
+### Storage Check (`admin` on `:namespace`)
+- `GET /v1/check/:namespace`
+  - Compares every version stored in R2 with the objects that really exist. Read-only.
+  - Returns:
+    ```json
+    {
+      "namespace": "app-prod",
+      "ok": false,
+      "checkedVersions": 12,
+      "storedBlobs": 12,
+      "missing": { "count": 1, "items": [{ "key": "blob.bin", "version": 3, "current": true, "r2Key": "blobs/..." }] },
+      "sizeMismatch": { "count": 0, "items": [] },
+      "orphaned": { "count": 1, "totalBytes": 2048, "items": [{ "r2Key": "blobs/...", "sizeBytes": 2048, "uploadedAt": "2026-12-31T00:00:00.000Z" }] }
+    }
+    ```
+  - `ok` is `false` when anything is missing or has the wrong size. `current: true` marks the live version of a key.
+  - `orphaned` objects belong to no version and only waste space. A very recent one may be a write still in progress.
+  - Counts are complete; each `items` list stops at 100. Content is not re-hashed, so damage that keeps the size is not detected.
 
 ---
 
@@ -130,6 +150,7 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `config.rollback` | `write` | `{ namespace, key, targetVersion, expectedVersion?, message? }` |
 | `sync.pull` | `read` | `{ namespace, since?, includeValues?, limit? }` |
 | `sync.batchGet` | `read` | `{ namespace, keys: string[] }` |
+| `storage.check` | `admin` | `{ namespace }` |
 | `token.create` | `admin` | `{ name, scopes, namespaces, expiresInSeconds? }` |
 | `token.list` | `admin` | `{}` |
 | `token.revoke` | `admin` | `{ id }` |

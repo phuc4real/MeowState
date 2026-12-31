@@ -235,6 +235,17 @@ Response:
 
 On the next sync, pass `since=14`. Only keys modified or deleted after sequence `14` are returned. If `hasMore` is `true`, loop until `hasMore` is `false`.
 
+### When a change has `valueMissing: true`
+
+The server still knows the key but its stored value is gone. Keep your local copy; this is not a delete. To repair the key, write it again from a machine that still has it, or roll back to a version that is intact. Either one creates a new version, so every machine receives it on its next sync.
+
+To find every affected key, run a check with an `admin` token:
+
+```bash
+curl "$MEOWSTATE_URL/v1/check/dotfiles" \
+  -H "Authorization: Bearer $MEOWSTATE_TOKEN"
+```
+
 ---
 
 ## 6. Using JSON-RPC 2.0 & Coding Agents

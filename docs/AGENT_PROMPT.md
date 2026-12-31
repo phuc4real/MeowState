@@ -55,6 +55,7 @@ Available methods:
    `{ "jsonrpc": "2.0", "id": 4, "method": "sync.pull", "params": { "namespace": "<ns>", "since": 0, "includeValues": true, "limit": 100 } }`
    - Persist `result.cursor` locally; pass it as `since` on the next sync.
    - Check `change.deleted === true` to remove locally deleted keys.
+   - If `change.valueMissing === true`, the server lost that value: keep the local copy, do not treat it as deleted or empty, and report the key to the user.
    - If `result.hasMore === true`, loop with `since = result.cursor`.
 5. **View version history & Rollback**:
    - History: `method: "config.versions"`, `params: { "namespace": "<ns>", "key": "<key>", "limit": 20 }`
