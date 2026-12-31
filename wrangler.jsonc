@@ -28,6 +28,7 @@
   "d1_databases": [
     {
       "binding": "DB",
+      "database_name": "meowstate-db",
       "database_id": "52f70445-36ab-491c-8f43-bf76f65b3b0e"
     }
   ],
