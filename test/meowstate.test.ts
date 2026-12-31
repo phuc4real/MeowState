@@ -1,6 +1,6 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { putConfig } from '../src/services/storage';
+import { deleteConfig, getConfig, putConfig, rollbackConfig } from '../src/services/storage';
 import type { AppBindings } from '../src/types';
 
 const MASTER_KEY = 'test-master-secret-key';
@@ -286,6 +286,32 @@ describe('MeowState Serverless Config Sync', () => {
       const body = await res.text();
       expect(res.status).toBe(200);
       expect(body).toBe('winner');
+    });
+  });
+
+  describe('Version races on delete and rollback', () => {
+    const target = { namespace: 'race-ns', key: 'settings', actorId: 'test' };
+    const write = (n: number) => putConfig(env, { ...target, format: 'json', jsonValue: { n } });
+
+    /** Another writer commits version 2 just before this operation's own batch runs. */
+    const losesRace = () =>
+      envWithBatch(async (statements) => {
+        await write(2);
+        await env.DB.batch(statements);
+        throw new Error('expected the losing batch to be rejected');
+      });
+
+    it.each([
+      ['delete', () => deleteConfig(losesRace(), target)],
+      ['rollback', () => rollbackConfig(losesRace(), { ...target, targetVersion: 1 })],
+    ])('returns a conflict and keeps the winning write when %s loses', async (_name, operation) => {
+      await write(1);
+
+      await expect(operation()).rejects.toMatchObject({ status: 409, code: 'VERSION_CONFLICT' });
+
+      const current = await getConfig(env, target.namespace, target.key);
+      expect(current?.record.version).toBe(2);
+      expect(current?.jsonValue).toEqual({ n: 2 });
     });
   });
 

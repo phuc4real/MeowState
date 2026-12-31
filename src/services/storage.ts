@@ -55,6 +55,18 @@ interface VersionRow {
   created_by: string;
 }
 
+/** True when another writer took the same version first, so D1 rolled the whole batch back. */
+function isVersionRace(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('UNIQUE constraint failed');
+}
+
+function toCommitError(err: unknown): unknown {
+  return isVersionRace(err)
+    ? Errors.conflict('Concurrent write conflict; please retry with latest version')
+    : err;
+}
+
 function getInlineThreshold(env: AppBindings): number {
   const parsed = Number(env.INLINE_THRESHOLD_BYTES ?? '65536');
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 65536;
@@ -328,17 +340,13 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
       updatedBy: input.actorId,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('UNIQUE constraint failed')) {
-      // Lost a version race: the batch rolled back, so nothing references this blob
-      if (r2Key) {
-        await env.BUCKET.delete(r2Key).catch(() => {});
-      }
-      throw Errors.conflict('Concurrent write conflict; please retry with latest version');
-    }
+    // Only a lost version race proves the batch rolled back and nothing references this blob.
     // Any other error may arrive after D1 committed (e.g. lost response), so keep the blob:
     // an orphan only wastes space, a missing blob loses the config
-    throw err;
+    if (r2Key && isVersionRace(err)) {
+      await env.BUCKET.delete(r2Key).catch(() => {});
+    }
+    throw toCommitError(err);
   }
 }
 
@@ -524,7 +532,9 @@ export async function deleteConfig(
     input.key,
   );
 
-  const results = await env.DB.batch([insertVersionStmt, updateConfigStmt]);
+  const results = await env.DB.batch([insertVersionStmt, updateConfigStmt]).catch((err) => {
+    throw toCommitError(err);
+  });
   const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
 
   return {
@@ -718,7 +728,9 @@ export async function rollbackConfig(
     input.actorId,
   );
 
-  const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]);
+  const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]).catch((err) => {
+    throw toCommitError(err);
+  });
   const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;
 
   return {
