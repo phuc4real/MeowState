@@ -308,11 +308,18 @@ async function dispatchMethod(
   }
 }
 
+/** For the request log. The names come from the client, so they are cut to size. */
+function methodNames(payload: unknown): string[] {
+  const items = Array.isArray(payload) ? payload.slice(0, 50) : [payload];
+  return items.map((item) => String((item as Partial<JsonRpcRequest> | null)?.method).slice(0, 40));
+}
+
 async function handleSingleRpc(
   raw: unknown,
   env: AppBindings,
   principal: AuthPrincipal,
   budget: ResponseBudget,
+  requestId: string,
 ): Promise<JsonRpcResponse | null> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return {
@@ -344,6 +351,16 @@ async function handleSingleRpc(
       id,
     };
   } catch (err) {
+    if (!(err instanceof AppError)) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          requestId,
+          rpcMethod: req.method,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
     if (!hasId) return null;
     if (err instanceof AppError) {
       return {
@@ -386,6 +403,8 @@ rpcRoutes.post('/', async (c) => {
     );
   }
 
+  c.set('rpcMethods', methodNames(payload));
+
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
       return c.json(
@@ -410,7 +429,7 @@ rpcRoutes.post('/', async (c) => {
 
     const responses: JsonRpcResponse[] = [];
     for (const item of payload) {
-      const res = await handleSingleRpc(item, c.env, principal, budget);
+      const res = await handleSingleRpc(item, c.env, principal, budget, c.get('requestId'));
       if (res !== null) {
         responses.push(res);
       }
@@ -422,7 +441,7 @@ rpcRoutes.post('/', async (c) => {
     return c.json(responses, 200);
   }
 
-  const response = await handleSingleRpc(payload, c.env, principal, budget);
+  const response = await handleSingleRpc(payload, c.env, principal, budget, c.get('requestId'));
   if (response === null) {
     return c.body(null, 204);
   }

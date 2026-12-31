@@ -151,4 +151,5 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `409` | `VERSION_CONFLICT` | `-32009` | `expectedVersion` mismatch or concurrent write race |
 | `412` | `PRECONDITION_FAILED` | `-32009` | `If-Match` ETag mismatch |
 | `413` | `PAYLOAD_TOO_LARGE` | `-32013` | Payload, request, metadata, or the values of a batch read exceed their [limit](#naming--validation-rules) |
+| `429` | `RATE_LIMITED` | — | More than 1200 requests a minute from one address (`ratelimits` in `wrangler.jsonc`) |
 | `500` | `INTERNAL_ERROR` | `-32603` | Unexpected server error |

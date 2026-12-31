@@ -1,5 +1,6 @@
-import { env, SELF } from 'cloudflare:test';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { createExecutionContext, env, SELF } from 'cloudflare:test';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import app from '../src/index';
 
 const MASTER_KEY = 'test-master-secret-key';
 
@@ -42,6 +43,37 @@ describe('MeowState Serverless Config Sync', () => {
   it('rejects unauthenticated requests to protected endpoints', async () => {
     const res = await SELF.fetch('http://localhost/v1/configs/default');
     expect(res.status).toBe(401);
+  });
+
+  describe('Protection and logs', () => {
+    const fetchWith = (path: string, init: RequestInit, bindings: object) =>
+      app.fetch(new Request(`http://localhost${path}`, init), { ...env, ...bindings }, createExecutionContext());
+
+    it('limits requests per client address before it checks the token', async () => {
+      const keys: string[] = [];
+      const RATE_LIMITER = {
+        limit: async ({ key }: { key: string }) => ({ success: keys.push(key) <= 1 }),
+      };
+      const attempt = () =>
+        fetchWith('/v1/tokens', { headers: authHeaders('guess', { 'CF-Connecting-IP': '192.0.2.1' }) }, { RATE_LIMITER });
+      expect((await attempt()).status).toBe(401);
+      expect((await attempt()).status).toBe(429);
+      expect(keys).toEqual(['192.0.2.1', '192.0.2.1']);
+    });
+
+    it('refuses the sample master key', async () => {
+      const sample = 'change-me-to-a-strong-random-secret';
+      const res = await fetchWith('/v1/tokens', { headers: authHeaders(sample) }, { ADMIN_MASTER_KEY: sample });
+      expect(res.status).toBe(401);
+    });
+
+    it('logs who called which RPC methods', async () => {
+      const log = vi.spyOn(console, 'log');
+      await fetchWith('/rpc', { method: 'POST', headers: authHeaders(), body: '{"jsonrpc":"2.0","id":1,"method":"token.list"}' }, {});
+      const entry = JSON.parse(log.mock.calls.at(-1)![0] as string);
+      log.mockRestore();
+      expect(entry).toMatchObject({ principalId: 'master', rpcMethods: ['token.list'] });
+    });
   });
 
   describe('Scoped API Tokens & RBAC', () => {

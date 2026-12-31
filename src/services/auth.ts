@@ -14,6 +14,25 @@ interface ApiTokenRow {
   last_used_at: string | null;
 }
 
+const SAMPLE_MASTER_KEY = 'change-me-to-a-strong-random-secret'; // .dev.vars.example
+const MIN_MASTER_KEY_LENGTH = 32;
+let warnedAboutMasterKey = false;
+
+/** Returns null when no usable master key is set. */
+function getMasterKey(env: AppBindings): string | null {
+  const key = env.ADMIN_MASTER_KEY;
+  if (!key) return null;
+  const isSample = key === SAMPLE_MASTER_KEY;
+  if ((isSample || key.length < MIN_MASTER_KEY_LENGTH) && !warnedAboutMasterKey) {
+    warnedAboutMasterKey = true;
+    const message = isSample
+      ? 'ADMIN_MASTER_KEY is the public sample value and is refused; set a random one'
+      : `ADMIN_MASTER_KEY is shorter than ${MIN_MASTER_KEY_LENGTH} characters and could be guessed; set a random one`;
+    console.warn(JSON.stringify({ level: 'warn', message }));
+  }
+  return isSample ? null : key;
+}
+
 export function extractBearerToken(request: Request): string | null {
   const authHeader = request.headers.get('Authorization');
   if (authHeader) {
@@ -40,8 +59,9 @@ export async function authenticateRequest(
   }
 
   // 1. Check bootstrap master key first (constant-time comparison)
-  if (env.ADMIN_MASTER_KEY && env.ADMIN_MASTER_KEY.length > 0) {
-    const isMaster = await timingSafeEqualString(rawToken, env.ADMIN_MASTER_KEY);
+  const masterKey = getMasterKey(env);
+  if (masterKey) {
+    const isMaster = await timingSafeEqualString(rawToken, masterKey);
     if (isMaster) {
       return {
         id: 'master',

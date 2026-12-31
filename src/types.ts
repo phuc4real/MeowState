@@ -5,6 +5,8 @@ export type VersionOperation = 'put' | 'delete' | 'rollback';
 
 export interface AppBindings extends Env {
   ADMIN_MASTER_KEY?: string;
+  /** Requests per client address. Without the binding there is no limit. */
+  RATE_LIMITER?: RateLimit;
 }
 
 export interface AuthPrincipal {
@@ -20,6 +22,7 @@ export interface HonoAppEnv {
   Variables: {
     principal: AuthPrincipal;
     requestId: string;
+    rpcMethods?: string[];
   };
 }
 
@@ -120,6 +123,8 @@ export const Errors = {
     new AppError(412, 'PRECONDITION_FAILED', message, -32009, details),
   payloadTooLarge: (message: string) =>
     new AppError(413, 'PAYLOAD_TOO_LARGE', message, -32013),
+  tooManyRequests: (message = 'Too many requests; try again in a minute') =>
+    new AppError(429, 'RATE_LIMITED', message),
   internal: (message = 'Internal server error') =>
     new AppError(500, 'INTERNAL_ERROR', message, -32603),
 };

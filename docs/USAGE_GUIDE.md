@@ -22,6 +22,8 @@ Configure it:
 - **Local dev**: put `ADMIN_MASTER_KEY=<your-generated-key>` in `.dev.vars`.
 - **Cloudflare production**: run `npx wrangler secret put ADMIN_MASTER_KEY` (or add it in **Cloudflare Dashboard → Workers & Pages → meowstate → Settings → Variables and Secrets**).
 
+The key should have at least 32 characters; the server logs a warning for a shorter one and refuses the sample value of `.dev.vars.example`.
+
 ### How to pass tokens in requests
 Both `ADMIN_MASTER_KEY` and scoped API tokens (`ms_live_...`) are sent using **either** header:
 - `Authorization: Bearer <token>` *(recommended)*

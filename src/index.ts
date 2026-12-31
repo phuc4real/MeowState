@@ -1,7 +1,7 @@
 import { Hono, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
-import { requireAuth } from './middleware/auth';
+import { limitRate, requireAuth } from './middleware/auth';
 import { configsRoutes } from './routes/configs';
 import { rpcRoutes } from './routes/rpc';
 import { syncRoutes } from './routes/sync';
@@ -61,6 +61,8 @@ app.use('*', async (c, next) => {
       path: c.req.path,
       status: c.res.status,
       durationMs,
+      principalId: c.get('principal')?.id,
+      rpcMethods: c.get('rpcMethods'),
     }),
   );
 });
@@ -76,8 +78,8 @@ app.get('/health', (c) => {
 });
 
 // Authenticated API routes
-app.use('/v1/*', requireAuth);
-app.use('/rpc', requireAuth);
+app.use('/v1/*', limitRate, requireAuth);
+app.use('/rpc', limitRate, requireAuth);
 
 const limitBody: MiddlewareHandler<HonoAppEnv> = (c, next) =>
   bodyLimit({
@@ -122,7 +124,7 @@ app.onError((err, c) => {
           requestId,
         },
       },
-      err.status as 400 | 401 | 403 | 404 | 409 | 412 | 413 | 500,
+      err.status as 400 | 401 | 403 | 404 | 409 | 412 | 413 | 429 | 500,
     );
   }
 
