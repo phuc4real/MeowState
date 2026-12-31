@@ -687,12 +687,18 @@ export async function rollbackConfig(
   const nowIso = new Date().toISOString();
   const commitMessage = input.message ?? `Rollback to v${input.targetVersion}`;
 
+  // Reading the checksum again inside the batch makes it fail if a prune removed the target in the
+  // meantime (NULL is not allowed here), so a rollback can never point at a deleted blob
   const insertVersionStmt = env.DB.prepare(
     `INSERT INTO config_versions (
       namespace, key, version, operation, format, content_type,
       storage_type, inline_data, r2_key, size_bytes, checksum_sha256, etag,
       encrypted, encryption_meta, metadata, commit_message, created_at, created_by
-    ) VALUES (?, ?, ?, 'rollback', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (
+      ?, ?, ?, 'rollback', ?, ?, ?, ?, ?, ?,
+      (SELECT checksum_sha256 FROM config_versions WHERE namespace = ? AND key = ? AND version = ?),
+      ?, ?, ?, ?, ?, ?, ?
+    )
     RETURNING seq`,
   ).bind(
     input.namespace,
@@ -704,7 +710,9 @@ export async function rollbackConfig(
     target.inline_data,
     target.r2_key,
     target.size_bytes,
-    target.checksum_sha256,
+    input.namespace,
+    input.key,
+    input.targetVersion,
     etag,
     target.encrypted,
     target.encryption_meta,
@@ -764,6 +772,11 @@ export async function rollbackConfig(
   );
 
   const results = await env.DB.batch([insertVersionStmt, upsertConfigStmt]).catch((err) => {
+    if (String(err).includes('NOT NULL constraint failed: config_versions.checksum_sha256')) {
+      throw Errors.notFound(
+        `Version ${input.targetVersion} of '${input.namespace}/${input.key}' was pruned`,
+      );
+    }
     throw toCommitError(err);
   });
   const insertedRow = results[0]?.results?.[0] as { seq: number } | undefined;

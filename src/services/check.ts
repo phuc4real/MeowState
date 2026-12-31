@@ -41,6 +41,28 @@ export interface BlobCheckReport {
   orphaned: { count: number; totalBytes: number; items: OrphanedBlob[] };
 }
 
+export interface StoredBlob {
+  size: number;
+  uploaded: Date;
+}
+
+/** Every R2 object of a namespace by key. Throws if any page of the listing fails. */
+export async function listStoredBlobs(
+  env: AppBindings,
+  namespace: string,
+): Promise<Map<string, StoredBlob>> {
+  const stored = new Map<string, StoredBlob>();
+  let cursor: string | undefined;
+  do {
+    const page = await env.BUCKET.list({ prefix: `blobs/${namespace}/`, cursor });
+    for (const object of page.objects) {
+      stored.set(object.key, { size: object.size, uploaded: object.uploaded });
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return stored;
+}
+
 /** Compares the blobs that D1 versions refer to with what R2 really holds. Read-only. */
 export async function checkNamespaceBlobs(
   env: AppBindings,
@@ -60,15 +82,7 @@ export async function checkNamespaceBlobs(
     .all<BlobReferenceRow>();
   const rows = result.results ?? [];
 
-  const stored = new Map<string, { size: number; uploaded: Date }>();
-  let cursor: string | undefined;
-  do {
-    const page = await env.BUCKET.list({ prefix: `blobs/${namespace}/`, cursor });
-    for (const object of page.objects) {
-      stored.set(object.key, { size: object.size, uploaded: object.uploaded });
-    }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
+  const stored = await listStoredBlobs(env, namespace);
 
   const missing: BrokenVersion[] = [];
   const sizeMismatch: SizeMismatch[] = [];

@@ -65,6 +65,15 @@ export const rollbackSchema = z.object({
   message: z.string().max(500).optional(),
 });
 
+/** Strict: a misspelled option must fail instead of falling back to a default that deletes more. */
+export const pruneSchema = z
+  .object({
+    keepVersions: z.number().int().min(1).max(10000).default(10),
+    keepDays: z.number().int().min(1).max(3650).default(30),
+    dryRun: z.boolean().default(true),
+  })
+  .strict();
+
 export const batchSyncSchema = z.object({
   get: z.array(z.string().min(1).max(256)).max(100).optional(),
   put: z

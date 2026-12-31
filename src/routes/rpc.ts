@@ -6,6 +6,7 @@ import {
   assertValidNamespace,
   createTokenSchema,
   encryptionMetaSchema,
+  pruneSchema,
 } from '../lib/validation';
 import {
   assertPermission,
@@ -14,6 +15,7 @@ import {
   revokeScopedToken,
 } from '../services/auth';
 import { checkNamespaceBlobs } from '../services/check';
+import { pruneNamespace } from '../services/prune';
 import {
   deleteConfig,
   getConfig,
@@ -118,11 +120,15 @@ const rpcStorageCheckSchema = z.object({
   namespace: z.string(),
 });
 
+const rpcStoragePruneSchema = pruneSchema.extend({
+  namespace: z.string(),
+});
+
 const rpcTokenRevokeSchema = z.object({
   id: z.string().min(1),
 });
 
-function parseParams<T>(schema: z.ZodType<T>, params: unknown): T {
+function parseParams<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, params: unknown): T {
   const result = schema.safeParse(params ?? {});
   if (!result.success) {
     throw Errors.badRequest('Invalid params', result.error.flatten());
@@ -286,6 +292,14 @@ async function dispatchMethod(
       assertPermission(principal, 'admin', namespace);
 
       return checkNamespaceBlobs(env, namespace);
+    }
+
+    case 'storage.prune': {
+      const { namespace: rawNamespace, ...options } = parseParams(rpcStoragePruneSchema, params);
+      const namespace = assertValidNamespace(rawNamespace);
+      assertPermission(principal, 'admin', namespace);
+
+      return pruneNamespace(env, namespace, options);
     }
 
     case 'token.create': {

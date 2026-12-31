@@ -1,7 +1,14 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { checkNamespaceBlobs, type BlobCheckReport } from '../src/services/check';
-import { deleteConfig, getConfig, putConfig, rollbackConfig } from '../src/services/storage';
+import { pruneNamespace, type PruneReport } from '../src/services/prune';
+import {
+  deleteConfig,
+  getConfig,
+  listVersions,
+  putConfig,
+  rollbackConfig,
+} from '../src/services/storage';
 import type { AppBindings } from '../src/types';
 
 const MASTER_KEY = 'test-master-secret-key';
@@ -613,6 +620,168 @@ describe('MeowState Serverless Config Sync', () => {
         version: 1,
         unchanged: true,
       });
+    });
+  });
+
+  describe('Pruning old versions and orphaned blobs', () => {
+    const ns = 'prune-ns';
+    const DAY = 24 * 60 * 60 * 1000;
+    /** Uploads are stamped with the real time, so the prune itself runs two days later. */
+    const now = new Date(Date.now() + 2 * DAY);
+    const policy = { keepVersions: 2, keepDays: 30, dryRun: false };
+
+    /** Writes one binary version per entry, each created that many days before `now`. */
+    const seed = async (key: string, daysAgo: number[]) => {
+      for (const days of daysAgo) {
+        const { version } = await putConfig(env, {
+          namespace: ns,
+          key,
+          format: 'binary',
+          binaryBytes: new TextEncoder().encode(`${key} ${days} days ago`),
+          actorId: 'test',
+        });
+        await env.DB.prepare(
+          'UPDATE config_versions SET created_at = ? WHERE namespace = ? AND key = ? AND version = ?',
+        )
+          .bind(new Date(now.getTime() - days * DAY).toISOString(), ns, key, version)
+          .run();
+      }
+    };
+    const versionsOf = async (key: string) =>
+      (await listVersions(env, ns, key)).map((v) => v.version);
+    const blobCount = async () =>
+      (await env.BUCKET.list({ prefix: `blobs/${ns}/` })).objects.length;
+    const readText = async (key: string) => (await getConfig(env, ns, key))?.r2Object?.text();
+    const rollbackToV1 = (key: string, bindings: AppBindings = env) =>
+      rollbackConfig(bindings, { namespace: ns, key, targetVersion: 1, actorId: 'test' });
+    const envWithList = (list: (options?: R2ListOptions) => Promise<R2Objects>): AppBindings => {
+      const bucket = { list, delete: (keys: string | string[]) => env.BUCKET.delete(keys) };
+      return { ...env, BUCKET: bucket as unknown as R2Bucket };
+    };
+
+    it('counts age from when a version was replaced, and always keeps the newest ones', async () => {
+      // v2 is 90 days old but was live until 10 days ago, so a burst of writes cannot push it out
+      await seed('burst.bin', [100, 90, 10, 9, 8, 7]);
+      // Everything is ancient, yet the last two stay
+      await seed('ancient.bin', [400, 300, 200]);
+
+      const planned = await pruneNamespace(env, ns, { ...policy, dryRun: true }, now);
+      expect(planned).toMatchObject({ dryRun: true, versions: { count: 2 }, blobs: { count: 2 } });
+      expect(await versionsOf('burst.bin')).toHaveLength(6);
+      expect(await blobCount()).toBe(9);
+
+      const done = await pruneNamespace(env, ns, policy, now);
+      expect(done).toEqual({ ...planned, dryRun: false });
+      expect(done.versions.items).toMatchObject([
+        { key: 'burst.bin', version: 1 },
+        { key: 'ancient.bin', version: 1 },
+      ]);
+      expect(await versionsOf('burst.bin')).toEqual([6, 5, 4, 3, 2]);
+      expect(await versionsOf('ancient.bin')).toEqual([3, 2]);
+      expect(await blobCount()).toBe(7);
+      expect(await readText('ancient.bin')).toBe('ancient.bin 200 days ago');
+      expect(await checkNamespaceBlobs(env, ns)).toMatchObject({ ok: true, orphaned: { count: 0 } });
+
+      // A second run has nothing left to do, and numbering continues
+      expect(await pruneNamespace(env, ns, policy, now)).toMatchObject({
+        versions: { count: 0 },
+        blobs: { count: 0 },
+      });
+      await seed('ancient.bin', [1]);
+      expect(await versionsOf('ancient.bin')).toEqual([4, 3, 2]);
+    });
+
+    it('keeps a blob that a rollback starts to share during the prune', async () => {
+      await seed('shared.bin', [100, 90, 80]);
+      const racing = envWithList(async (options) => {
+        await rollbackToV1('shared.bin');
+        return env.BUCKET.list(options);
+      });
+
+      await pruneNamespace(racing, ns, policy, now);
+      expect(await versionsOf('shared.bin')).toEqual([4, 3]);
+      expect(await readText('shared.bin')).toBe('shared.bin 100 days ago');
+      expect(await checkNamespaceBlobs(env, ns)).toMatchObject({ ok: true });
+    });
+
+    it('fails a rollback whose target is pruned before it commits', async () => {
+      await seed('target.bin', [100, 90, 80]);
+      const racing = envWithBatch(async (statements) => {
+        await pruneNamespace(env, ns, policy, now);
+        await env.DB.batch(statements);
+        throw new Error('expected the rollback to be rejected');
+      });
+
+      await expect(rollbackToV1('target.bin', racing)).rejects.toMatchObject({ status: 404 });
+      expect(await versionsOf('target.bin')).toEqual([3, 2]);
+      expect(await readText('target.bin')).toBe('target.bin 80 days ago');
+    });
+
+    it('removes orphans only once they are a day old', async () => {
+      await env.BUCKET.put(`blobs/${ns}/orphan`, 'abc');
+      await env.BUCKET.put(`blobs/${ns}-2/orphan`, 'other namespace');
+
+      expect((await pruneNamespace(env, ns, policy)).blobs.count).toBe(0);
+      expect(await blobCount()).toBe(1);
+      expect((await pruneNamespace(env, ns, policy, now)).blobs).toEqual({ count: 1, totalBytes: 3 });
+      expect(await blobCount()).toBe(0);
+      expect(await env.BUCKET.head(`blobs/${ns}-2/orphan`)).not.toBeNull();
+    });
+
+    it('deletes nothing when R2 cannot be listed or a live value is lost', async () => {
+      await seed('a.bin', [100, 90, 80]);
+      const unlistable = envWithList(() => Promise.reject(new Error('list failed')));
+      await expect(pruneNamespace(unlistable, ns, policy, now)).rejects.toThrow('list failed');
+
+      const live = await env.DB.prepare('SELECT r2_key FROM configs WHERE namespace = ?')
+        .bind(ns)
+        .first<{ r2_key: string }>();
+      await env.BUCKET.delete(live!.r2_key);
+      await expect(pruneNamespace(env, ns, policy, now)).rejects.toMatchObject({
+        status: 409,
+        code: 'STORAGE_DAMAGED',
+        details: { keys: ['a.bin'] },
+      });
+
+      expect(await versionsOf('a.bin')).toEqual([3, 2, 1]);
+      expect(await blobCount()).toBe(2);
+    });
+
+    it('is a dry run by default, rejects unknown options and requires admin', async () => {
+      await seed('api.bin', [100, 90, 80]);
+      const post = async (path: string, body: unknown, token = MASTER_KEY) => {
+        const res = await SELF.fetch(`http://localhost${path}`, {
+          method: 'POST',
+          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, body: (await res.json()) as any };
+      };
+      const url = `/v1/prune/${ns}`;
+      const rpc = async (params: object, token?: string) =>
+        (await post('/rpc', { jsonrpc: '2.0', id: 1, method: 'storage.prune', params }, token)).body;
+
+      const defaults = (await post(url, {})).body as PruneReport;
+      expect(defaults).toMatchObject({ dryRun: true, keepVersions: 10, keepDays: 30 });
+      expect((await post(url, { keepVersions: 1 })).body.versions.count).toBe(2);
+      expect((await rpc({ namespace: ns, keepVersions: 1 })).result.versions.count).toBe(2);
+
+      expect((await post(url, { keepDay: 365, dryRun: false })).status).toBe(400);
+      expect((await post(url, { keepVersions: 0, dryRun: false })).status).toBe(400);
+      expect((await rpc({ namespace: ns, keepDay: 365, dryRun: false })).error.code).toBe(-32602);
+
+      const writer = { name: 'w', scopes: ['write'], namespaces: [ns] };
+      const { token } = (await post('/v1/tokens', writer)).body;
+      const everything = { keepVersions: 1, dryRun: false };
+      expect((await post(url, everything, token)).status).toBe(403);
+      expect((await rpc({ namespace: ns, ...everything }, token)).error.code).toBe(-32003);
+      expect(await versionsOf('api.bin')).toEqual([3, 2, 1]);
+
+      expect((await post(url, everything)).body).toMatchObject({
+        dryRun: false,
+        versions: { count: 2 },
+      });
+      expect(await versionsOf('api.bin')).toEqual([3]);
     });
   });
 
