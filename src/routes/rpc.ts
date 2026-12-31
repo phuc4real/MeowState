@@ -67,7 +67,7 @@ const rpcSetSchema = z.object({
   contentType: z.string().min(1).max(128).optional(),
   encrypted: z.boolean().optional(),
   encryptionMeta: encryptionMetaSchema.nullable().optional(),
-  metadata: z.record(z.unknown()).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
 });

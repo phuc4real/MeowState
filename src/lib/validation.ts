@@ -39,21 +39,20 @@ export const createTokenSchema = z.object({
 });
 
 export const encryptionMetaSchema = z
-  .object({
+  .looseObject({
     alg: z.string().min(1).max(64),
     iv: z.string().max(256).optional(),
     keyId: z.string().max(128).optional(),
     salt: z.string().max(256).optional(),
     kdf: z.string().max(64).optional(),
-  })
-  .passthrough();
+  });
 
 export const putJsonEnvelopeSchema = z.object({
   value: z.unknown(),
   contentType: z.string().min(1).max(128).optional(),
   encrypted: z.boolean().optional(),
   encryptionMeta: encryptionMetaSchema.nullable().optional(),
-  metadata: z.record(z.unknown()).nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).nullable().optional(),
   expectedVersion: z.number().int().nonnegative().optional(),
   message: z.string().max(500).optional(),
 });
@@ -76,7 +75,7 @@ export const batchSyncSchema = z.object({
         contentType: z.string().min(1).max(128).optional(),
         encrypted: z.boolean().optional(),
         encryptionMeta: encryptionMetaSchema.nullable().optional(),
-        metadata: z.record(z.unknown()).nullable().optional(),
+        metadata: z.record(z.string(), z.unknown()).nullable().optional(),
         expectedVersion: z.number().int().nonnegative().optional(),
         message: z.string().max(500).optional(),
       }),
