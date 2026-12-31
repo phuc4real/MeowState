@@ -102,6 +102,40 @@ describe('MeowState Serverless Config Sync', () => {
       });
       expect(afterRevoke.status).toBe(401);
     });
+
+    it('lets only an admin of all namespaces manage tokens', async () => {
+      const createToken = (token: string, namespaces: string[]) =>
+        SELF.fetch('http://localhost/v1/tokens', {
+          method: 'POST',
+          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ name: 'admin', scopes: ['admin'], namespaces }),
+        });
+      const limited = (await (await createToken(MASTER_KEY, ['app-x'])).json()) as { id: string; token: string };
+      const full = (await (await createToken(MASTER_KEY, ['*'])).json()) as { token: string };
+
+      expect((await createToken(limited.token, ['*'])).status).toBe(403);
+      expect((await createToken(limited.token, ['app-x'])).status).toBe(403);
+      expect((await SELF.fetch('http://localhost/v1/tokens', { headers: authHeaders(limited.token) })).status).toBe(403);
+      const revoke = await SELF.fetch(`http://localhost/v1/tokens/${limited.id}`, {
+        method: 'DELETE',
+        headers: authHeaders(limited.token),
+      });
+      expect(revoke.status).toBe(403);
+
+      const rpc = await SELF.fetch('http://localhost/rpc', {
+        method: 'POST',
+        headers: authHeaders(limited.token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify([
+          { jsonrpc: '2.0', id: 1, method: 'token.create', params: { name: 'x', scopes: ['read'], namespaces: ['*'] } },
+          { jsonrpc: '2.0', id: 2, method: 'token.list' },
+          { jsonrpc: '2.0', id: 3, method: 'token.revoke', params: { id: limited.id } },
+        ]),
+      });
+      const codes = ((await rpc.json()) as Array<{ error?: { code: number } }>).map((r) => r.error?.code);
+      expect(codes).toEqual([-32003, -32003, -32003]);
+
+      expect((await createToken(full.token, ['app-x'])).status).toBe(201);
+    });
   });
 
   describe('JSON Configs, Nested Keys, Versioning, ETag & Rollback', () => {

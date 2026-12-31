@@ -11,7 +11,7 @@ All `/v1/*` and `/rpc` endpoints require one of:
 ### Token Types & Permissions
 - **Master Key** (`ADMIN_MASTER_KEY`): Full `read`, `write`, `admin` access across `*`.
 - **Scoped API Tokens** (`ms_live_*`):
-  - **Scopes**: `read`, `write` (implies `read`), `admin` (implies `read` + `write` + token management).
+  - **Scopes**: `read`, `write` (implies `read`), `admin` (implies `read` + `write`, and token management when the token's namespaces include `"*"`).
   - **Namespace ACL**: `"*"`, exact match (`"app-prod"`), or prefix wildcard (`"agent/*"` matches `agent`, `agent/...`, `agent-...`, `agent....`).
 
 ### Naming & Validation Rules
@@ -44,7 +44,7 @@ All `/v1/*` and `/rpc` endpoints require one of:
 ### Health
 - `GET /health` — Public. Returns `{ status, service, version, environment }`.
 
-### Tokens (`admin` scope)
+### Tokens (`admin` scope on namespace `*`)
 - `POST /v1/tokens`
   - Body: `{ "name": string, "scopes": ("read"|"write"|"admin")[], "namespaces": string[], "expiresInSeconds"?: number }`
   - Returns `201`: `{ token, id, name, tokenPrefix, scopes, namespaces, createdAt, expiresAt, revokedAt, lastUsedAt }`. Raw `token` is shown **once**.
@@ -130,9 +130,9 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `config.rollback` | `write` | `{ namespace, key, targetVersion, expectedVersion?, message? }` |
 | `sync.pull` | `read` | `{ namespace, since?, includeValues?, limit? }` |
 | `sync.batchGet` | `read` | `{ namespace, keys: string[] }` |
-| `token.create` | `admin` | `{ name, scopes, namespaces, expiresInSeconds? }` |
-| `token.list` | `admin` | `{}` |
-| `token.revoke` | `admin` | `{ id }` |
+| `token.create` | `admin` on `*` | `{ name, scopes, namespaces, expiresInSeconds? }` |
+| `token.list` | `admin` on `*` | `{}` |
+| `token.revoke` | `admin` on `*` | `{ id }` |
 
 ---
 

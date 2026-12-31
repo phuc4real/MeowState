@@ -99,7 +99,7 @@ After clicking **Deploy**, Cloudflare automatically provisions the Worker, D1 da
 
 All `/v1/*` and `/rpc` endpoints require `Authorization: Bearer <token>` (or `X-API-Key: <token>`).
 
-### 1. Scoped Tokens (`admin` scope)
+### 1. Scoped Tokens (`admin` scope on all namespaces)
 
 ```bash
 # Create a scoped token for a CLI/Agent restricted to "agent/*"

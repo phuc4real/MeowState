@@ -9,6 +9,7 @@ import {
 } from '../lib/validation';
 import {
   assertPermission,
+  assertTokenAdmin,
   createScopedToken,
   listScopedTokens,
   revokeScopedToken,
@@ -274,20 +275,20 @@ async function dispatchMethod(
     }
 
     case 'token.create': {
-      assertPermission(principal, 'admin');
+      assertTokenAdmin(principal);
       const p = parseParams(createTokenSchema, params);
       const created = await createScopedToken(env, p);
       return { token: created.token, ...created.summary };
     }
 
     case 'token.list': {
-      assertPermission(principal, 'admin');
+      assertTokenAdmin(principal);
       const tokens = await listScopedTokens(env);
       return { tokens };
     }
 
     case 'token.revoke': {
-      assertPermission(principal, 'admin');
+      assertTokenAdmin(principal);
       const p = parseParams(rpcTokenRevokeSchema, params);
       const revoked = await revokeScopedToken(env, p.id);
       if (!revoked) {

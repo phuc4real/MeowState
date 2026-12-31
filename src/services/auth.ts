@@ -138,6 +138,17 @@ export function assertPermission(
   }
 }
 
+/**
+ * Managing tokens reaches every namespace: a new token can name any of them, and the list and
+ * revocation cover all tokens. So a namespace-limited admin token must not do it.
+ */
+export function assertTokenAdmin(principal: AuthPrincipal): void {
+  assertPermission(principal, 'admin');
+  if (!principal.isMaster && !principal.namespaces.includes('*')) {
+    throw Errors.forbidden("Managing tokens requires access to all namespaces ('*')");
+  }
+}
+
 export interface CreateTokenInput {
   name: string;
   scopes: Scope[];

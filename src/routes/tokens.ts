@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { createTokenSchema } from '../lib/validation';
 import {
-  assertPermission,
+  assertTokenAdmin,
   createScopedToken,
   listScopedTokens,
   revokeScopedToken,
@@ -12,7 +12,7 @@ export const tokensRoutes = new Hono<HonoAppEnv>();
 
 tokensRoutes.post('/', async (c) => {
   const principal = c.get('principal');
-  assertPermission(principal, 'admin');
+  assertTokenAdmin(principal);
 
   const body = await c.req.json().catch(() => {
     throw Errors.badRequest('Invalid JSON body');
@@ -35,7 +35,7 @@ tokensRoutes.post('/', async (c) => {
 
 tokensRoutes.get('/', async (c) => {
   const principal = c.get('principal');
-  assertPermission(principal, 'admin');
+  assertTokenAdmin(principal);
 
   const tokens = await listScopedTokens(c.env);
   return c.json({ tokens });
@@ -43,7 +43,7 @@ tokensRoutes.get('/', async (c) => {
 
 tokensRoutes.delete('/:id', async (c) => {
   const principal = c.get('principal');
-  assertPermission(principal, 'admin');
+  assertTokenAdmin(principal);
 
   const id = c.req.param('id');
   const revoked = await revokeScopedToken(c.env, id);
