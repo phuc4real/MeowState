@@ -760,6 +760,8 @@ export async function rollbackConfig(
 export interface SyncChangeItem extends ConfigRecord {
   value?: unknown;
   binaryBase64?: string;
+  /** Set when values were requested but the backing R2 object is gone. */
+  valueMissing?: true;
 }
 
 export async function pullSync(
@@ -802,6 +804,9 @@ export async function pullSync(
             const buf = new Uint8Array(await obj.arrayBuffer());
             item.binaryBase64 = encodeBase64(buf);
           }
+        } else {
+          // Flag instead of throwing: one lost blob must not block the whole namespace
+          item.valueMissing = true;
         }
       }
     }

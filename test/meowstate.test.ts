@@ -385,6 +385,30 @@ describe('MeowState Serverless Config Sync', () => {
       const object = await env.BUCKET.head(await blobKeyOf('hash-ns', 'a.bin'));
       expect(object?.checksums.toJSON().sha256).toBe(record.checksum);
     });
+
+    it('flags a lost value during sync without blocking the other keys', async () => {
+      await put('lost-ns', 'gone.bin', 'gone');
+      await put('lost-ns', 'kept.bin', 'kept');
+      await env.BUCKET.delete(await blobKeyOf('lost-ns', 'gone.bin'));
+
+      const pull = async (query: string) => {
+        const res = await SELF.fetch(`http://localhost/v1/sync/lost-ns?${query}`, {
+          headers: authHeaders(),
+        });
+        expect(res.status).toBe(200);
+        return ((await res.json()) as { changes: Array<Record<string, unknown>> }).changes;
+      };
+
+      const [gone, kept] = await pull('since=0&includeValues=true');
+      expect(gone).toMatchObject({ key: 'gone.bin', deleted: false, valueMissing: true });
+      expect(gone).not.toHaveProperty('binaryBase64');
+      expect(kept).toMatchObject({ key: 'kept.bin', binaryBase64: btoa('kept') });
+      expect(kept).not.toHaveProperty('valueMissing');
+
+      // Without values nothing is read from R2, so nothing is claimed about it
+      const [metadataOnly] = await pull('since=0');
+      expect(metadataOnly).not.toHaveProperty('valueMissing');
+    });
   });
 
   describe('JSON-RPC 2.0 Endpoint', () => {
