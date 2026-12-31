@@ -262,7 +262,24 @@ curl "$MEOWSTATE_URL/v1/check/dotfiles" \
 
 ---
 
-## 6. Using JSON-RPC 2.0 & Coding Agents
+## 6. Cleaning Up Old Versions
+
+Every write keeps the previous version, so storage only grows. With an `admin` token, first see what a cleanup would remove:
+
+```bash
+curl -X POST "$MEOWSTATE_URL/v1/prune/dotfiles" \
+  -H "Authorization: Bearer $MEOWSTATE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "keepVersions": 10, "keepDays": 30 }'
+```
+
+This keeps the newest 10 versions of each key, plus every version that was still live within the last 30 days. If the report looks right, send the same request with `"dryRun": false`.
+
+Deleted versions cannot be restored. Restoring D1 to an earlier time does not help either: the rows come back, but their R2 objects do not.
+
+---
+
+## 7. Using JSON-RPC 2.0 & Coding Agents
 
 For scripts and AI agents, `POST /rpc` lets you batch multiple reads/writes into a single HTTP round-trip:
 

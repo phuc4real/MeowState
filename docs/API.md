@@ -140,6 +140,16 @@ All `/v1/*` and `/rpc` endpoints require one of:
   - `orphaned` objects belong to no version and only waste space. A very recent one may be a write still in progress.
   - Counts are complete; each `items` list stops at 100. Content is not re-hashed, so damage that keeps the size is not detected.
 
+### Prune (`admin` on `:namespace`)
+- `POST /v1/prune/:namespace`
+  - Body: `{ "keepVersions"?: 10, "keepDays"?: 30, "dryRun"?: true }` (send at least `{}`). Unknown options are rejected with `400`.
+  - **Permanently** deletes a version only when both are true: it is not among the newest `keepVersions` of its key, and it was replaced more than `keepDays` days ago. Age counts from the replacement, not from creation. The live version is never deleted.
+  - Then deletes R2 objects that no version refers to and that are more than 24 hours old.
+  - `dryRun` is on by default: it deletes nothing and reports what would go. Send `"dryRun": false` to delete.
+  - Returns `{ namespace, dryRun, keepVersions, keepDays, versions: { count, items: [{ key, version, supersededAt }] }, blobs: { count, totalBytes } }`. `items` stops at 100.
+  - Returns `409 STORAGE_DAMAGED` and deletes nothing if the live value of any key is missing from R2. Repair or delete the keys in `details.keys` first.
+  - Delta sync is not affected. A pruned version returns `404` when read or used as a rollback target.
+
 ---
 
 ## JSON-RPC 2.0 Endpoint (`POST /rpc`)
@@ -157,6 +167,7 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `sync.pull` | `read` | `{ namespace, since?, includeValues?, limit? }` |
 | `sync.batchGet` | `read` | `{ namespace, keys: string[] }` |
 | `storage.check` | `admin` | `{ namespace }` |
+| `storage.prune` | `admin` | `{ namespace, keepVersions?, keepDays?, dryRun? }` |
 | `token.create` | `admin` | `{ name, scopes, namespaces, expiresInSeconds? }` |
 | `token.list` | `admin` | `{}` |
 | `token.revoke` | `admin` | `{ id }` |
@@ -173,6 +184,7 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `404` | `NOT_FOUND` | `-32004` | Config, version, or token not found |
 | `404` | `METHOD_NOT_FOUND` | `-32601` | Unknown JSON-RPC method |
 | `409` | `VERSION_CONFLICT` | `-32009` | `expectedVersion` mismatch or concurrent write race |
+| `409` | `STORAGE_DAMAGED` | `-32010` | Prune refused because a live value is missing from R2 |
 | `412` | `PRECONDITION_FAILED` | `-32009` | `If-Match` ETag mismatch |
 | `413` | `PAYLOAD_TOO_LARGE` | `-32013` | Payload exceeds `MAX_PAYLOAD_BYTES` |
 | `500` | `INTERNAL_ERROR` | `-32603` | Unexpected server error |

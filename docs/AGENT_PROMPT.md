@@ -28,6 +28,7 @@ You have access to **MeowState**, a serverless Config-as-a-Service hosted on Clo
 - **NEVER** hardcode, print, log, or commit `MEOWSTATE_TOKEN` or `ADMIN_MASTER_KEY` into source code or config values.
 - **Respect E2EE configs**: Before modifying any key, check `encrypted` (`X-Meow-Encrypted`). If `encrypted: true`, treat the payload as opaque ciphertext and **do not overwrite it with plaintext** unless the user explicitly instructs you and supplies the client-side encryption workflow.
 - **Always use Optimistic Locking on updates**: Read the current `version` (or `ETag`) first, then pass `expectedVersion` (or `If-Match`) when writing. On `409 Conflict` / `412 Precondition Failed` / JSON-RPC `-32009`, re-fetch the latest version, merge safely, and retry (max 3 attempts).
+- **Never call `storage.prune` with `dryRun: false`** unless the user explicitly asks for it: it deletes version history permanently.
 - **Always include a concise `message`** describing why a config was changed so version history remains auditable.
 
 ## Choosing Between REST and JSON-RPC 2.0
