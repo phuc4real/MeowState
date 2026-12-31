@@ -15,6 +15,7 @@ Usage:
   meowstate pull     <folder>                 Get changes from the server
   meowstate sync     <folder>                 Both
   meowstate versions <folder> <file>          List the versions the server has of a file
+  meowstate deleted  <folder>                 List the files that were deleted on the server
   meowstate restore  <folder> <file>          Put a file back (the latest, or --to <version>)
   meowstate keygen   <key file>               Make an encryption key
 
@@ -31,11 +32,12 @@ Encryption, one of the two is needed:
 Files:
   --include <glob>        Only these, e.g. "**/*.md"      (can be repeated)
   --exclude <glob>        Not these                       (can be repeated)
+                          Both also match names that start with a dot
 
 Behavior:
   --on-conflict <choice>  keep: report it, touch nothing (default)
                           local: send this side · remote: take the server's
-  --allow-empty           Let push and sync delete everything when the folder is empty
+  --allow-mass-delete     Let a run delete all files, or more than half of them (from 10 on)
   --dry-run               Show what would happen
   --state-dir <folder>    Where sync state is kept        (default: ~/.meowstate)
   --json                  Print one JSON object
@@ -59,8 +61,9 @@ export type Command =
   | { name: 'help' }
   | { name: 'keygen'; file: string }
   | { name: 'versions'; connection: Connection; file: string }
+  | { name: 'deleted'; connection: Connection }
   | { name: 'restore'; connection: Connection; file: string; version: number | undefined }
-  | { name: SyncCommand; connection: Connection; onConflict: ConflictChoice; allowEmpty: boolean; dryRun: boolean };
+  | { name: SyncCommand; connection: Connection; onConflict: ConflictChoice; allowMassDelete: boolean; dryRun: boolean };
 
 type Environment = Record<string, string | undefined>;
 
@@ -87,6 +90,8 @@ export function parseCommand(argv: string[], env: Environment): Command {
       const connection = connect(folder!);
       return name === 'versions' ? { name, connection, file } : { name, connection, file, version: parseVersion(values.to) };
     }
+    case 'deleted':
+      return { name, connection: connect(operands('folder')[0]!) };
     case 'status':
     case 'push':
     case 'pull':
@@ -95,7 +100,7 @@ export function parseCommand(argv: string[], env: Environment): Command {
         name,
         connection: connect(operands('folder')[0]!),
         onConflict: parseConflict(values['on-conflict']),
-        allowEmpty: values['allow-empty'] ?? false,
+        allowMassDelete: values['allow-mass-delete'] ?? false,
         dryRun: values['dry-run'] ?? false,
       };
     default:
@@ -146,7 +151,7 @@ function parse(argv: string[]) {
         include: { type: 'string', multiple: true },
         exclude: { type: 'string', multiple: true },
         'on-conflict': { type: 'string' },
-        'allow-empty': { type: 'boolean' },
+        'allow-mass-delete': { type: 'boolean' },
         'dry-run': { type: 'boolean' },
         'state-dir': { type: 'string' },
         to: { type: 'string' },

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { generateKey, parseKey } from './encryption.ts';
 import { CliError, errorMessage, hasCode } from './errors.ts';
 import { Folder } from './folder.ts';
@@ -43,7 +43,21 @@ async function run(command: Command): Promise<Report> {
       return {
         exitCode: 0,
         data: { path: command.file, versions },
-        text: versions.map((v) => `v${v.version}  ${v.createdAt}  ${v.operation}  ${v.sizeBytes} B`).join('\n'),
+        text: versions
+          .map((v) => `v${v.version}  ${printable(v.createdAt)}  ${printable(v.operation)}  ${v.sizeBytes} B`)
+          .join('\n'),
+      };
+    }
+
+    case 'deleted': {
+      const { folder, remote } = await open(command.connection);
+      const files = [...(await remote.list())]
+        .filter(([path, file]) => file.deleted && folder.covers(path))
+        .map(([path, file]) => ({ path, lastVersion: file.version - 1 }));
+      return {
+        exitCode: 0,
+        data: { files },
+        text: files.map((file) => `${printable(file.path)}  (restore --to ${file.lastVersion})`).join('\n') || 'No deleted files',
       };
     }
 
@@ -57,12 +71,15 @@ async function run(command: Command): Promise<Report> {
     }
 
     default: {
-      const { name, connection, onConflict, allowEmpty, dryRun } = command;
-      const items = await runSync({ command: name, ...(await open(connection)), onConflict, allowEmpty, dryRun });
+      const { name, connection, onConflict, allowMassDelete, dryRun } = command;
+      const items = await runSync({ command: name, ...(await open(connection)), onConflict, allowMassDelete, dryRun });
       const has = (outcome: string) => items.some((item) => item.outcome === outcome);
       const lines = items.map(
-        (item) => `${item.outcome.padEnd(10)}  ${item.action.padEnd(13)}  ${item.path}${item.detail ? `  (${item.detail})` : ''}`,
+        (item) => `${item.outcome.padEnd(10)}  ${item.action.padEnd(13)}  ${printable(item.path)}${item.detail ? `  (${printable(item.detail)})` : ''}`,
       );
+      if (items.some((item) => item.copy)) {
+        lines.push(`Replaced and deleted local files are kept for 30 days in ${join(connection.stateDir, 'replaced')}`);
+      }
       return {
         exitCode: has('failed') ? 1 : has('unresolved') ? 2 : 0,
         data: { command: name, items },
@@ -70,6 +87,14 @@ async function run(command: Command): Promise<Report> {
       };
     }
   }
+}
+
+/** File names and messages can come from the server: they must not control the terminal or fake a line. */
+function printable(text: string): string {
+  return text.replace(
+    /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
 }
 
 async function open(connection: Connection) {
@@ -89,6 +114,6 @@ try {
 } catch (err) {
   const message = errorMessage(err);
   if (json) console.log(JSON.stringify({ ok: false, error: message }));
-  else console.error(err instanceof CliError ? `Error: ${message}` : err);
+  else console.error(err instanceof CliError ? `Error: ${printable(message)}` : err);
   process.exitCode = 1;
 }

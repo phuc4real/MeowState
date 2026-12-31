@@ -38,6 +38,7 @@ meowstate pull     <folder> --key-file <file>              # get changes from th
 meowstate sync     <folder> --key-file <file>              # both
 meowstate versions <folder> <file> --key-file <file>       # versions the server has of a file
 meowstate restore  <folder> <file> --to 3 --key-file <file>  # put version 3 back; without --to, the latest
+meowstate deleted  <folder> --key-file <file>              # files that were deleted on the server
 ```
 
 `meowstate help` lists all options. The ones to know:
@@ -45,20 +46,25 @@ meowstate restore  <folder> <file> --to 3 --key-file <file>  # put version 3 bac
 | Option | Effect |
 |---|---|
 | `--prefix <prefix>` | Keeps several folders apart in one namespace. Default: `files` |
-| `--include`, `--exclude <glob>` | Which files count, on both sides. `*.md` matches only the top folder, `**/*.md` all of them. Can be repeated |
+| `--include`, `--exclude <glob>` | Which files count, on both sides. `*.md` matches only the top folder, `**/*.md` all of them. Both also match names that start with a dot. Can be repeated |
 | `--on-conflict keep\|local\|remote` | What to do with a file that changed on both sides |
 | `--dry-run` | Shows what would happen |
-| `--plain` | Stores the contents unencrypted. Without a key and without `--plain`, the CLI stops |
+| `--allow-mass-delete` | Lets a run delete all files, or more than half of them when that is 10 or more |
+| `--plain` | Stores the contents unencrypted. Anyone who can write to the namespace can then change your files, so do not use it for a folder whose files a program or an AI agent follows. Without a key and without `--plain`, the CLI stops |
 | `--json` | Prints one JSON object, errors included |
 
 ## How it behaves
 
-- **Deletions are synced.** The server keeps the earlier versions, so `restore --to <version>` brings a deleted file back.
-- **Conflicts are not merged.** By default a conflict is reported and neither side is touched. `local` sends this side as a new version. `remote` takes the server's and keeps yours in `~/.meowstate/replaced`.
-- **An empty folder deletes nothing.** `push` and `sync` stop when all files are gone, unless you add `--allow-empty`. `pull` fetches everything again.
-- **Encryption** is AES-256-GCM on this machine. The server still sees file names, sizes and times. With a key, content that is not encrypted, was changed, or belongs to another file is refused.
+- **Deletions are synced.** The server keeps the earlier versions: `deleted` lists the files and `restore --to <version>` brings one back.
+- **Restored files win.** The next `push` or `sync` uploads what you restored as a new version, also over changes this machine never got.
+- **Local files that are replaced or deleted are kept** in `~/.meowstate/replaced` for 30 days, unencrypted.
+- **Conflicts are not merged.** By default a conflict is reported and neither side is touched. `local` sends this side as a new version. `remote` takes the server's. A choice the command cannot carry out, such as `push --on-conflict remote`, leaves the conflict.
+- **A mass deletion stops the run**, on either side, unless you add `--allow-mass-delete`. `pull` into an empty folder fetches everything again.
+- **Encryption** is AES-256-GCM on this machine. The server still sees file names, sizes and times. With a key, content that is not encrypted, was changed, belongs to another file, or is an old version presented as the latest is refused.
+- **Do not roll back encrypted files with the API** (`POST .../rollback`): the CLI refuses the result. Use `restore --to <version>`, then `push`.
+- **What encryption cannot show:** someone who controls the server can hide files or changes, and a machine that syncs for the first time cannot tell that everything it gets is old.
 - **Sync state** (what each file was at the last sync) is in `~/.meowstate/state`. Losing it is harmless, except that a deletion not synced yet comes back.
-- Symbolic links are left out. A file can be up to 10 MB (`MAX_PAYLOAD_BYTES` on the server).
+- Symbolic links and junctions are reported and not followed, and nothing behind them is synced. A file can be up to 10 MB (`MAX_PAYLOAD_BYTES` on the server).
 
 ## Run it from another program
 
@@ -76,7 +82,7 @@ An option wins over its variable. Run one command per folder at a time.
 | Exit code | Meaning |
 |---|---|
 | `0` | Done |
-| `1` | An error, or at least one file failed |
+| `1` | An error, or at least one file failed. The other files are still synced |
 | `2` | Conflicts are left |
 
 `status`, `push`, `pull` and `sync` with `--json` print only the files that differ:
@@ -92,11 +98,12 @@ An option wins over its variable. Run one command per folder at a time.
 }
 ```
 
-- `action`: `upload`, `delete-remote`, `download`, `delete-local`, `conflict`
-- `outcome`: `done`, `planned` (dry run or `status`), `skipped` (belongs to the other direction), `unresolved`, `failed`
+- `action`: `upload`, `delete-remote`, `download`, `delete-local`, `conflict`, `check` (failed before it was clear what to do), `link` (not followed)
+- `outcome`: `done`, `planned` (dry run or `status`), `skipped` (a link, or it belongs to the other direction), `unresolved`, `failed`
+- `copy`: where a local file that was replaced or deleted is kept
 
 An error that stops the whole run prints `{ "ok": false, "error": "..." }`.
 
 ## Development
 
-In `cli/`: `npm test`, `npm run typecheck`, `npm run build`. The tests run the CLI against a small stand-in for the server, `cli/test/server.ts`. Keep it in line with `src/routes/configs.ts`.
+In `cli/`: `npm test` (or `npm run test:cli` in the root), `npm run typecheck`, `npm run build`. The tests run the CLI against a small stand-in for the server, `cli/test/server.ts`. Keep it in line with `src/routes/configs.ts`.

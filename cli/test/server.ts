@@ -60,6 +60,16 @@ export class FakeServer {
     return saved;
   }
 
+  delete(key: string): Version {
+    return this.put(key, Buffer.alloc(0), '', '', 'delete');
+  }
+
+  /** What POST .../rollback does: the old content becomes the latest version. */
+  rollback(key: string, version: number): void {
+    const old = this.versions.get(key)![version - 1]!;
+    this.put(key, old.body, old.encrypted, old.meta);
+  }
+
   #answer(method: string, rawUrl: string, header: (name: string) => string, body: Buffer) {
     const json = (status: number, data: unknown) => ({ status, body: JSON.stringify(data), headers: {} });
     const error = (status: number, message: string) => json(status, { error: { message } });
@@ -89,12 +99,11 @@ export class FakeServer {
     if (method === 'GET') {
       const found = one ? this.versions.get(one[1]!)?.[Number(one[2]) - 1] : current;
       if (!found) return error(404, 'Not found');
-      if (found.operation === 'delete') return json(200, { value: null });
+      if (found.operation === 'delete') return one ? json(200, { value: null }) : error(404, 'Not found');
       return {
         status: 200,
         body: found.body,
         headers: {
-          ETag: `W/${found.etag}`,
           'X-Meow-Format': 'binary',
           'X-Meow-Checksum': sha256(found.body),
           'X-Meow-Encrypted': found.encrypted || 'false',
@@ -103,9 +112,10 @@ export class FakeServer {
       };
     }
     if (Number(header('X-Meow-Expected-Version')) !== (current?.version ?? 0)) return error(409, 'Version conflict');
+    if (method === 'DELETE' && current?.operation !== 'put') return error(404, 'Not found');
     return json(200, method === 'PUT'
       ? this.put(key, body, header('X-Meow-Encrypted'), header('X-Meow-Encryption-Meta'))
-      : this.put(key, Buffer.alloc(0), '', '', 'delete'));
+      : this.delete(key));
   }
 }
 

@@ -39,7 +39,11 @@ export function keyToPath(prefix: string, key: string): string | null {
       .split(/(_x[0-9A-F]{2})/)
       .map((part) => (/^_x[0-9A-F]{2}$/.test(part) ? Buffer.from(part.slice(2), 'hex') : Buffer.from(part))),
   ).toString('utf8');
-  return pathToKey(prefix, path) === key ? path : null;
+  try {
+    return pathToKey(prefix, path) === key ? path : null;
+  } catch {
+    return null; // Too long when written our way.
+  }
 }
 
 /** The server is not trusted to name files: a path must stay inside the folder on every OS. */

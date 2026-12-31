@@ -51,7 +51,7 @@ export class Remote {
       const response = await this.#send('GET', `/v1/configs/${namespace}?${query}`);
       const page = (await response.json()) as { items: ConfigRecord[]; nextCursor: string | null };
       for (const item of page.items) {
-        // The server matches a prefix without regard to case, so other keys can be in the page.
+        // Other tools may have written keys here that are not file names of ours.
         const path = keyToPath(prefix, item.key);
         if (path !== null) files.set(path, { version: item.version, etag: item.etag, deleted: item.deleted });
       }
@@ -60,40 +60,39 @@ export class Remote {
     return files;
   }
 
-  async download(path: string, version?: number): Promise<{ content: Buffer; etag: string }> {
-    const suffix = version === undefined ? '' : `/versions/${version}`;
-    const response = await this.#send('GET', this.#fileUrl(path) + suffix);
+  async download(path: string, version: number): Promise<Buffer> {
+    const response = await this.#send('GET', `${this.#fileUrl(path)}/versions/${version}`);
     if (response.headers.get('X-Meow-Format') !== 'binary') {
-      throw new CliError(
-        version === undefined ? 'Not a file that this tool stored' : `Version ${version} is a deletion or not a file`,
-      );
+      throw new CliError(`Version ${version} is a deletion, or not a file that this tool stored`);
     }
     const body = Buffer.from(await response.arrayBuffer());
     if (sha256(body) !== response.headers.get('X-Meow-Checksum')) {
       throw new CliError('The download is damaged; try again');
     }
-    return { content: this.#open(path, body, response.headers), etag: strongEtag(response.headers.get('ETag')) };
+    return this.#open(path, version, body, response.headers);
   }
 
   /** `expectedVersion` is 0 for a file the server never had. */
-  async upload(path: string, content: Uint8Array, expectedVersion: number): Promise<{ etag: string }> {
+  async upload(path: string, content: Uint8Array, expectedVersion: number): Promise<RemoteFile> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/octet-stream',
       'X-Meow-Expected-Version': String(expectedVersion),
     };
     let body = content;
     if (this.#options.key) {
-      const encrypted = encrypt(this.#options.key, this.#context(path), content);
+      const encrypted = encrypt(this.#options.key, this.#context(path, expectedVersion + 1), content);
       body = encrypted.body;
       headers['X-Meow-Encrypted'] = 'true';
       headers['X-Meow-Encryption-Meta'] = JSON.stringify(encrypted.meta);
     }
     const response = await this.#send('PUT', this.#fileUrl(path), headers, body);
-    return { etag: ((await response.json()) as ConfigRecord).etag };
+    return (await response.json()) as ConfigRecord;
   }
 
-  async delete(path: string, expectedVersion: number): Promise<void> {
-    await this.#send('DELETE', this.#fileUrl(path), { 'X-Meow-Expected-Version': String(expectedVersion) });
+  async delete(path: string, expectedVersion: number): Promise<RemoteFile> {
+    const headers = { 'X-Meow-Expected-Version': String(expectedVersion) };
+    const response = await this.#send('DELETE', this.#fileUrl(path), headers);
+    return (await response.json()) as ConfigRecord;
   }
 
   async versions(path: string): Promise<FileVersion[]> {
@@ -106,7 +105,7 @@ export class Remote {
    * With a key, content that is not encrypted is refused: else whoever can write to the server
    * could put text of their own into the folder.
    */
-  #open(path: string, body: Buffer, headers: Headers): Buffer {
+  #open(path: string, version: number, body: Buffer, headers: Headers): Buffer {
     const { key } = this.#options;
     const encrypted = headers.get('X-Meow-Encrypted') === 'true';
     if (!key) {
@@ -115,15 +114,16 @@ export class Remote {
     }
     if (!encrypted) throw new CliError('This file is not encrypted on the server; read it with --plain if you trust it');
     const meta = JSON.parse(headers.get('X-Meow-Encryption-Meta') ?? '{}') as EncryptionMeta;
-    return decrypt(key, this.#context(path), body, meta);
+    return decrypt(key, this.#context(path, version), body, meta);
   }
 
-  #context(path: string): string {
-    return `${this.#options.namespace}/${pathToKey(this.#options.prefix, path)}`;
+  /** The version is the one that was asked for, not the one that the server claims to send. */
+  #context(path: string, version: number): string {
+    return `${this.#options.namespace}/${pathToKey(this.#options.prefix, path)}@${version}`;
   }
 
   #fileUrl(path: string): string {
-    return `/v1/configs/${this.#context(path)}`;
+    return `/v1/configs/${this.#options.namespace}/${pathToKey(this.#options.prefix, path)}`;
   }
 
   async #send(method: string, url: string, headers: Record<string, string> = {}, body?: Uint8Array): Promise<Response> {
@@ -152,9 +152,4 @@ export class Remote {
     if (response.status === 409) throw new RemoteChangedError('Changed on the server meanwhile; run it again');
     throw new CliError(`Server answered ${response.status}${message ? `: ${message}` : ''}`);
   }
-}
-
-/** A proxy may mark an ETag as weak. */
-function strongEtag(etag: string | null): string {
-  return (etag ?? '').replace(/^W\//, '');
 }

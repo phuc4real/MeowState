@@ -33,7 +33,10 @@ export function parseKey(text: string): EncryptionKey {
   return { bytes, id: sha256(bytes).slice(0, 12) };
 }
 
-/** `context` (namespace and key) is authenticated, so the server cannot swap one file for another. */
+/**
+ * `context` (namespace, key and version) is authenticated, so the server cannot pass off one file
+ * as another, or an old version as the latest.
+ */
 export function encrypt(key: EncryptionKey, context: string, plain: Uint8Array): { body: Buffer; meta: EncryptionMeta } {
   const iv = randomBytes(IV_BYTES);
   const cipher = createCipheriv('aes-256-gcm', key.bytes, iv).setAAD(Buffer.from(context));
@@ -57,6 +60,6 @@ export function decrypt(key: EncryptionKey, context: string, body: Uint8Array, m
       .setAuthTag(body.subarray(split));
     return Buffer.concat([decipher.update(body.subarray(0, split)), decipher.final()]);
   } catch {
-    throw new CliError('The encrypted content is damaged or was changed on the server');
+    throw new CliError('Cannot be verified: it was damaged, changed or rolled back on the server. Put a good version back with: restore --to');
   }
 }

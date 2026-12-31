@@ -9,16 +9,19 @@ export type SyncCommand = 'status' | 'push' | 'pull' | 'sync';
 export type ConflictChoice = 'keep' | 'local' | 'remote';
 
 /**
- * done: carried out · planned: would be, without --dry-run · skipped: belongs to the other direction
- * unresolved: a conflict, nothing touched · failed: see detail
+ * done: carried out · planned: would be, without --dry-run · skipped: belongs to the other direction,
+ * or is a link · unresolved: a conflict, nothing touched · failed: see detail
  */
 export type Outcome = 'done' | 'planned' | 'skipped' | 'unresolved' | 'failed';
 
 export interface SyncItem {
   path: string;
-  action: Action;
+  /** check: it failed before it was clear what to do. link: links are not followed. */
+  action: Action | 'check' | 'link';
   outcome: Outcome;
   detail?: string;
+  /** Where the local file that was replaced or deleted is kept. */
+  copy?: string;
 }
 
 export interface SyncRequest {
@@ -27,7 +30,7 @@ export interface SyncRequest {
   remote: Remote;
   state: SyncState;
   onConflict: ConflictChoice;
-  allowEmpty: boolean;
+  allowMassDelete: boolean;
   dryRun: boolean;
 }
 
@@ -36,9 +39,15 @@ interface Step {
   action: Action;
   localHash: string | undefined;
   remote: RemoteFile | undefined;
-  /** The local file has changes that the server never got. */
-  losesLocal: boolean;
 }
+
+interface Local {
+  hashes: Map<string, string>;
+  links: string[];
+  unreadable: Map<string, string>;
+}
+
+const MASS_DELETE_MIN = 10;
 
 const DIRECTIONS: Record<SyncCommand, readonly Action[]> = {
   status: ['upload', 'delete-remote', 'download', 'delete-local'],
@@ -51,73 +60,113 @@ export async function runSync(request: SyncRequest): Promise<SyncItem[]> {
   const { command, folder, state } = request;
   const dryRun = request.dryRun || command === 'status';
 
-  const paths = await folder.list();
-  if (paths === null && command === 'push') throw new CliError(`Folder not found: ${folder.root}`);
-  const local = new Map<string, string>();
-  for (const path of paths ?? []) {
-    const content = await folder.read(path);
-    if (content) local.set(path, sha256(content));
+  const local = await readLocal(folder, command);
+
+  // Someone who pulls into an empty folder wants the files back, not to hear that they are deleted here.
+  if (local.hashes.size === 0 && command === 'pull') {
+    for (const [path, synced] of state.files) {
+      if (synced.hash !== null && folder.covers(path)) state.files.delete(path);
+    }
   }
 
-  // A folder that lost everything is far more often a wrong path or a lost disk than a wish to
-  // delete the backup. Pull then fetches all of it again.
-  if (local.size === 0 && command === 'pull') {
-    for (const path of [...state.files.keys()].filter((path) => folder.covers(path))) state.files.delete(path);
+  const remoteFiles = await request.remote.list();
+  const { steps, items } = await planSteps(request, local, remoteFiles);
+  if (!dryRun && !request.allowMassDelete) {
+    // Both sides together, so that renaming a folder, which adds as many files, is no mass deletion.
+    const remotePaths = [...remoteFiles].filter(([path, file]) => !file.deleted && folder.covers(path)).map(([path]) => path);
+    const total = new Set([...local.hashes.keys(), ...remotePaths]).size;
+    refuseMassDelete(steps, 'delete-remote', total, 'on the server', 'If they are missing by mistake, restore them (with pull if the folder is empty).');
+    refuseMassDelete(steps, 'delete-local', total, 'in this folder', 'They were deleted on the server.');
   }
 
-  const steps = await planSteps(request, local);
-  if (local.size === 0 && !request.allowEmpty && !dryRun && steps.some((step) => step.action === 'delete-remote')) {
-    throw new CliError(
-      `${folder.root} has no files left. Run pull to get them back, or add --allow-empty to delete them on the server too`,
-    );
-  }
-
-  const items: SyncItem[] = [];
   try {
     for (const step of steps) items.push(await carryOut(request, step, dryRun));
   } finally {
     if (!dryRun) await state.save();
   }
+  // Not worth failing for; the next run tries again.
+  if (!dryRun) await state.deleteOldCopies().catch(() => {});
   return items.sort((a, b) => (a.path < b.path ? -1 : 1));
 }
 
-async function planSteps(request: SyncRequest, local: Map<string, string>): Promise<Step[]> {
-  const { folder, remote, state, onConflict } = request;
-  const remoteFiles = await remote.list();
-  const paths = new Set([...local.keys(), ...remoteFiles.keys(), ...state.files.keys()]);
+async function readLocal(folder: Folder, command: SyncCommand): Promise<Local> {
+  const listing = await folder.list();
+  if (listing === null && command === 'push') throw new CliError(`Folder not found: ${folder.root}`);
 
+  const local: Local = { hashes: new Map(), links: listing?.links ?? [], unreadable: new Map() };
+  for (const path of listing?.files ?? []) {
+    try {
+      const content = await folder.read(path);
+      // Not a deletion: an editor may be replacing it right now.
+      if (!content) throw new CliError('It disappeared while it was read; run it again');
+      local.hashes.set(path, sha256(content));
+    } catch (err) {
+      local.unreadable.set(path, errorMessage(err));
+    }
+  }
+  return local;
+}
+
+async function planSteps(
+  request: SyncRequest,
+  local: Local,
+  remoteFiles: Map<string, RemoteFile>,
+): Promise<{ steps: Step[]; items: SyncItem[] }> {
+  const { folder, remote, state } = request;
   const steps: Step[] = [];
-  for (const path of paths) {
-    if (!folder.covers(path)) continue;
-    const localHash = local.get(path);
+  const items: SyncItem[] = [
+    ...local.links.map((path): SyncItem => ({ path, action: 'link', outcome: 'skipped', detail: 'Links are not followed' })),
+    ...[...local.unreadable].map(([path, detail]): SyncItem => ({ path, action: 'check', outcome: 'failed', detail })),
+  ];
+
+  for (const path of new Set([...local.hashes.keys(), ...remoteFiles.keys(), ...state.files.keys()])) {
+    if (!folder.covers(path) || local.unreadable.has(path)) continue;
+    // What is behind a link looks deleted but is not.
+    if (local.links.some((link) => path === link || path.startsWith(`${link}/`))) continue;
+
+    const localHash = local.hashes.get(path);
     const remoteFile = remoteFiles.get(path);
     let decision = decide(localHash, remoteFile, state.files.get(path));
 
     if (decision === 'compare') {
-      const { content, etag } = await remote.download(path);
-      if (sha256(content) === localHash) {
-        state.files.set(path, { etag, hash: localHash });
-        decision = 'none';
-      } else {
-        decision = 'conflict';
+      try {
+        const content = await remote.download(path, remoteFile!.version);
+        decision = sha256(content) === localHash ? 'none' : 'conflict';
+      } catch (err) {
+        items.push({ path, action: 'check', outcome: 'failed', detail: errorMessage(err) });
+        continue;
       }
+      if (decision === 'none') remember(state, path, remoteFile!, localHash!);
     }
+    if (decision === 'settle') remember(state, path, remoteFile!, null);
     if (decision === 'forget') state.files.delete(path);
-    if (decision === 'none' || decision === 'forget') continue;
+    if (decision === 'none' || decision === 'settle' || decision === 'forget') continue;
 
-    const losesLocal = decision === 'conflict' && localHash !== undefined;
-    if (decision === 'conflict' && onConflict === 'local') {
-      decision = localHash === undefined ? 'delete-remote' : 'upload';
-    } else if (decision === 'conflict' && onConflict === 'remote') {
-      decision = remoteFile?.deleted ? 'delete-local' : 'download';
-    }
-    steps.push({ path, action: decision, localHash, remote: remoteFile, losesLocal });
+    const action = decision === 'conflict' ? resolveConflict(request, localHash, remoteFile!) : decision;
+    steps.push({ path, action, localHash, remote: remoteFile });
   }
 
   // Deletions first: where case does not count, renaming a.md to A.md is a deletion and a
   // download of what is one file on disk.
-  const isDeletion = (step: Step) => (step.action.startsWith('delete') ? 0 : 1);
-  return steps.sort((a, b) => isDeletion(a) - isDeletion(b));
+  const order = (step: Step) => (step.action.startsWith('delete') ? 0 : 1);
+  return { steps: steps.sort((a, b) => order(a) - order(b)), items };
+}
+
+/** A choice that this command cannot carry out, such as push with "remote", leaves the conflict. */
+function resolveConflict(request: SyncRequest, localHash: string | undefined, remote: RemoteFile): Action {
+  let action: Action = 'conflict';
+  if (request.onConflict === 'local') action = localHash === undefined ? 'delete-remote' : 'upload';
+  if (request.onConflict === 'remote') action = remote.deleted ? 'delete-local' : 'download';
+  return DIRECTIONS[request.command].includes(action) ? action : 'conflict';
+}
+
+/** Many files gone at once is far more often a wrong path, a lost disk or a stolen token than a wish. */
+function refuseMassDelete(steps: Step[], action: Action, total: number, where: string, hint: string): void {
+  const count = steps.filter((step) => step.action === action).length;
+  const isMass = count > 0 && (count >= total || (count >= MASS_DELETE_MIN && count > total / 2));
+  if (isMass) {
+    throw new CliError(`This would delete ${count} files ${where}, all or most of them. ${hint} To delete them, add --allow-mass-delete`);
+  }
 }
 
 async function carryOut(request: SyncRequest, step: Step, dryRun: boolean): Promise<SyncItem> {
@@ -126,8 +175,8 @@ async function carryOut(request: SyncRequest, step: Step, dryRun: boolean): Prom
   if (!DIRECTIONS[request.command].includes(action)) return { path, action, outcome: 'skipped' };
   if (dryRun) return { path, action, outcome: 'planned' };
   try {
-    const detail = await apply(request, step);
-    return { path, action, outcome: 'done', ...(detail ? { detail } : {}) };
+    const copy = await apply(request, step);
+    return { path, action, outcome: 'done', ...(copy ? { copy } : {}) };
   } catch (err) {
     if (err instanceof RemoteChangedError) {
       return { path, action: 'conflict', outcome: 'unresolved', detail: err.message };
@@ -136,49 +185,63 @@ async function carryOut(request: SyncRequest, step: Step, dryRun: boolean): Prom
   }
 }
 
+/** Returns where the replaced local file is kept, if there was one. */
 async function apply({ folder, remote, state }: SyncRequest, step: Step): Promise<string | undefined> {
   const { path } = step;
   if (step.action === 'upload') {
     const content = await folder.read(path);
     if (!content) throw new CliError('The file is gone; run it again');
-    const { etag } = await remote.upload(path, content, step.remote?.version ?? 0);
-    state.files.set(path, { etag, hash: sha256(content) });
+    remember(state, path, await remote.upload(path, content, step.remote?.version ?? 0), sha256(content));
     return undefined;
   }
   if (step.action === 'delete-remote') {
-    await remote.delete(path, step.remote!.version);
-    state.files.delete(path);
+    remember(state, path, await remote.delete(path, step.remote!.version), null);
     return undefined;
   }
 
-  const incoming = step.action === 'download' ? await remote.download(path) : undefined;
+  const incoming = step.action === 'download' ? await remote.download(path, step.remote!.version) : undefined;
 
   // Read again right before replacing it: it may have been edited since it was listed. This also
   // catches two names that are one file on this disk.
   const current = await folder.read(path);
   if ((current && sha256(current)) !== step.localHash) throw new CliError('The local file changed meanwhile; run it again');
-  const copy = step.losesLocal && current ? await state.keepCopy(path, current) : undefined;
+  const copy = current && (await state.keepCopy(path, current));
 
-  if (incoming) {
-    await folder.write(path, incoming.content);
-    state.files.set(path, { etag: incoming.etag, hash: sha256(incoming.content) });
-  } else {
-    if (current) await folder.delete(path);
-    state.files.delete(path);
-  }
-  return copy && `Your version is kept in ${copy}`;
+  if (incoming) await folder.write(path, incoming);
+  else if (current) await folder.delete(path);
+  remember(state, path, step.remote!, incoming ? sha256(incoming) : null);
+  return copy;
 }
 
-/** Puts an earlier version (or the latest one) back into the folder. The next push uploads it. */
+function remember(state: SyncState, path: string, { version, etag }: Omit<RemoteFile, 'deleted'>, hash: string | null): void {
+  state.files.set(path, { version, etag, hash });
+}
+
+/**
+ * Puts an earlier version (or the latest one) back into the folder. The next push or sync uploads
+ * it, also when the server has a newer version or a deletion that this folder never got.
+ */
 export async function restoreFile(
   { folder, remote, state }: Pick<SyncRequest, 'folder' | 'remote' | 'state'>,
   path: string,
   version: number | undefined,
 ): Promise<{ copy?: string }> {
-  const { content } = await remote.download(path, version);
+  const latest = (await remote.list()).get(path);
+  if (!latest) throw new CliError(`The server has no file ${path}`);
+  if (version === undefined && latest.deleted) {
+    throw new CliError(`${path} is deleted on the server. Add --to ${latest.version - 1} for the version before that`);
+  }
+  const wanted = version ?? latest.version;
+  const content = await remote.download(path, wanted);
+
   const current = await folder.read(path);
-  if (current?.equals(content)) return {};
-  const copy = current && (await state.keepCopy(path, current));
-  await folder.write(path, content);
+  const isSame = current?.equals(content) ?? false;
+  const copy = current && !isSame ? await state.keepCopy(path, current) : undefined;
+  if (!isSame) await folder.write(path, content);
+
+  // An older version is a local change to the latest one, whose hash is not known here: "" matches
+  // no content.
+  remember(state, path, latest, wanted === latest.version ? sha256(content) : '');
+  await state.save();
   return copy ? { copy } : {};
 }
