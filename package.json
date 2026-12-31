@@ -16,8 +16,8 @@
     "deploy": "wrangler deploy",
     "cf-typegen": "wrangler types",
     "typecheck": "tsc --noEmit",
-    "db:migrate:local": "wrangler d1 migrations apply meowstate-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply meowstate-db --remote",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
     "test": "vitest run",
     "test:watch": "vitest"
   },
