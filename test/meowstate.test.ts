@@ -311,6 +311,103 @@ describe('MeowState Serverless Config Sync', () => {
     });
   });
 
+  describe('Limits', () => {
+    const MB = 1024 * 1024;
+    const json = { 'Content-Type': 'application/json' };
+    const call = (path: string, body: unknown, token = MASTER_KEY) =>
+      SELF.fetch(`http://localhost${path}`, {
+        method: 'POST',
+        headers: authHeaders(token, json),
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      });
+
+    it('answers a large invalid request briefly', async () => {
+      const res = await call('/v1/sync/limits/batch', { get: Array(300_000).fill(1) });
+      expect(res.status).toBe(400);
+      expect((await res.text()).length).toBeLessThan(2000);
+
+      const items = await call('/v1/sync/limits/batch', { put: Array(50).fill({}) });
+      expect(items.status).toBe(400);
+      expect((await items.text()).length).toBeLessThan(4000);
+    });
+
+    it('refuses a body over the limit, with and without Content-Length', async () => {
+      const body = 'x'.repeat(16 * MB);
+      expect((await call('/v1/sync/limits/batch', body)).status).toBe(413);
+      expect((await call('/rpc', body)).status).toBe(413);
+      const streamed = await SELF.fetch('http://localhost/v1/configs/limits/big.bin', {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/octet-stream' }),
+        body: new Blob([body]).stream(),
+      });
+      expect(streamed.status).toBe(413);
+    });
+
+    it('checks the namespace of a batch before its body', async () => {
+      const created = await call('/v1/tokens', { name: 'other', scopes: ['read'], namespaces: ['other'] });
+      const { token } = (await created.json()) as { token: string };
+      expect((await call('/v1/sync/limits/batch', 'not json', token)).status).toBe(403);
+      expect((await call('/v1/sync/other/batch', { put: [{ key: 'a', value: 1 }] }, token)).status).toBe(403);
+    });
+
+    it('splits large values over pages, and refuses them in one batch', async () => {
+      const keys = ['a.bin', 'b.bin', 'c.bin'];
+      for (const key of keys) {
+        const res = await SELF.fetch(`http://localhost/v1/configs/large/${key}`, {
+          method: 'PUT',
+          headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/octet-stream' }),
+          body: new Uint8Array(7 * MB),
+        });
+        expect(res.status).toBe(201);
+      }
+
+      const seen: string[] = [];
+      let since = 0;
+      let pages = 0;
+      for (let hasMore = true; hasMore; pages++) {
+        const res = await SELF.fetch(`http://localhost/v1/sync/large?since=${since}&includeValues=true`, {
+          headers: authHeaders(),
+        });
+        const page = (await res.json()) as { cursor: number; hasMore: boolean; changes: Array<{ key: string }> };
+        seen.push(...page.changes.map((change) => change.key));
+        ({ hasMore, cursor: since } = page);
+      }
+      expect(seen).toEqual(keys);
+      expect(pages).toBe(2);
+
+      expect((await call('/v1/sync/large/batch', { get: keys })).status).toBe(413);
+      const get = (key: string, id: number) => ({ jsonrpc: '2.0', id, method: 'config.get', params: { namespace: 'large', key } });
+      const rpc = (await (await call('/rpc', keys.map(get))).json()) as Array<{ error?: { code: number } }>;
+      expect(rpc.map((r) => r.error?.code)).toEqual([undefined, undefined, -32013]);
+    });
+
+    it('limits metadata', async () => {
+      const res = await SELF.fetch('http://localhost/v1/configs/limits/meta', {
+        method: 'PUT',
+        headers: authHeaders(MASTER_KEY, json),
+        body: JSON.stringify({ value: 1, metadata: { note: 'x'.repeat(20_000) } }),
+      });
+      expect(res.status).toBe(413);
+    });
+
+    it('lists by exact prefix, also a long one', async () => {
+      const long = 'p'.repeat(100);
+      for (const key of ['a_b/1', 'aXb/2', 'A_b/3', `${long}/4`]) {
+        await SELF.fetch(`http://localhost/v1/configs/prefixes/${key}`, {
+          method: 'PUT',
+          headers: authHeaders(MASTER_KEY, json),
+          body: JSON.stringify({ value: 1 }),
+        });
+      }
+      const list = async (prefix: string) => {
+        const res = await SELF.fetch(`http://localhost/v1/configs/prefixes?prefix=${prefix}`, { headers: authHeaders() });
+        return ((await res.json()) as { items: Array<{ key: string }> }).items.map((item) => item.key);
+      };
+      expect(await list('a_b/')).toEqual(['a_b/1']);
+      expect(await list(`${long}/`)).toEqual([`${long}/4`]);
+    });
+  });
+
   describe('JSON-RPC 2.0 Endpoint', () => {
     it('handles single calls, batch calls, binary base64, and standard JSON-RPC errors', async () => {
       // Batch set (JSON + Binary) and get

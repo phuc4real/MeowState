@@ -1,11 +1,13 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { requireAuth } from './middleware/auth';
 import { configsRoutes } from './routes/configs';
 import { rpcRoutes } from './routes/rpc';
 import { syncRoutes } from './routes/sync';
 import { tokensRoutes } from './routes/tokens';
-import { AppError, type HonoAppEnv } from './types';
+import { getMaxRequestBytes } from './services/storage';
+import { AppError, Errors, type HonoAppEnv } from './types';
 
 const app = new Hono<HonoAppEnv>();
 
@@ -76,6 +78,16 @@ app.get('/health', (c) => {
 // Authenticated API routes
 app.use('/v1/*', requireAuth);
 app.use('/rpc', requireAuth);
+
+const limitBody: MiddlewareHandler<HonoAppEnv> = (c, next) =>
+  bodyLimit({
+    maxSize: getMaxRequestBytes(c.env),
+    onError: () => {
+      throw Errors.payloadTooLarge('Request body is too large');
+    },
+  })(c, next);
+app.use('/v1/*', limitBody);
+app.use('/rpc', limitBody);
 
 app.route('/v1/tokens', tokensRoutes);
 app.route('/v1/configs', configsRoutes);

@@ -65,6 +65,44 @@ export function getMaxPayloadBytes(env: AppBindings): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 10485760;
 }
 
+/** Room for the largest payload as base64, plus the JSON around it. */
+export function getMaxRequestBytes(env: AppBindings): number {
+  return Math.ceil((getMaxPayloadBytes(env) * 4) / 3) + 1024 * 1024;
+}
+
+const MAX_RESPONSE_VALUE_BYTES = 16 * 1024 * 1024;
+const MAX_METADATA_BYTES = 16 * 1024;
+
+/** Limits the values that one JSON answer holds in memory. Binary downloads are streamed and need none. */
+export class ResponseBudget {
+  #left: number;
+
+  constructor(env: AppBindings) {
+    // A single value always fits.
+    this.#left = Math.max(MAX_RESPONSE_VALUE_BYTES, getMaxPayloadBytes(env));
+  }
+
+  fits(bytes: number): boolean {
+    return bytes <= this.#left;
+  }
+
+  take(bytes: number): void {
+    if (!this.fits(bytes)) {
+      throw Errors.payloadTooLarge('The values are too large for one response; ask for fewer at a time');
+    }
+    this.#left -= bytes;
+  }
+}
+
+function serializeMetadata(name: string, value: object | null | undefined): string | null {
+  if (!value) return null;
+  const json = JSON.stringify(value);
+  if (textEncoder.encode(json).byteLength > MAX_METADATA_BYTES) {
+    throw Errors.payloadTooLarge(`${name} exceeds limit (${MAX_METADATA_BYTES} bytes)`);
+  }
+  return json;
+}
+
 function mapConfigRow(row: ConfigRow): ConfigRecord {
   return {
     namespace: row.namespace,
@@ -189,6 +227,9 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
     );
   }
 
+  const encryptionMetaJson = serializeMetadata('encryptionMeta', input.encryptionMeta);
+  const metadataJson = serializeMetadata('metadata', input.metadata);
+
   const existing = await env.DB.prepare(
     `SELECT * FROM configs WHERE namespace = ? AND key = ?`,
   )
@@ -225,8 +266,6 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
   }
 
   const encryptedFlag = input.encrypted ? 1 : 0;
-  const encryptionMetaJson = input.encryptionMeta ? JSON.stringify(input.encryptionMeta) : null;
-  const metadataJson = input.metadata ? JSON.stringify(input.metadata) : null;
 
   try {
     const insertVersionStmt = env.DB.prepare(
@@ -351,7 +390,12 @@ export async function getConfig(
   env: AppBindings,
   namespace: string,
   key: string,
-  options?: { version?: number; includePayload?: boolean; includeDeleted?: boolean },
+  options?: {
+    version?: number;
+    includePayload?: boolean;
+    includeDeleted?: boolean;
+    budget?: ResponseBudget;
+  },
 ): Promise<LoadedConfigPayload | null> {
   const includePayload = options?.includePayload ?? true;
 
@@ -389,6 +433,7 @@ export async function getConfig(
       return { record };
     }
 
+    options?.budget?.take(record.sizeBytes);
     return hydratePayload(env, record, verRow.inline_data, verRow.r2_key);
   }
 
@@ -406,6 +451,7 @@ export async function getConfig(
     return { record };
   }
 
+  options?.budget?.take(record.sizeBytes);
   return hydratePayload(env, record, row.inline_data, row.r2_key);
 }
 
@@ -558,8 +604,9 @@ export async function listConfigs(
     conditions.push('deleted = 0');
   }
   if (options?.prefix) {
-    conditions.push('key LIKE ?');
-    params.push(`${options.prefix}%`);
+    // Not LIKE: it ignores case, reads "_" as a wildcard, and D1 refuses patterns over 50 bytes.
+    conditions.push('substr(key, 1, length(?)) = ?');
+    params.push(options.prefix, options.prefix);
   }
   if (options?.cursor) {
     conditions.push('key > ?');
@@ -749,7 +796,7 @@ export interface SyncChangeItem extends ConfigRecord {
 export async function pullSync(
   env: AppBindings,
   namespace: string,
-  options?: { since?: number; includeValues?: boolean; limit?: number },
+  options?: { since?: number; includeValues?: boolean; limit?: number; budget?: ResponseBudget },
 ): Promise<{ namespace: string; cursor: number; hasMore: boolean; changes: SyncChangeItem[] }> {
   const since = Math.max(options?.since ?? 0, 0);
   const limit = Math.min(Math.max(options?.limit ?? 100, 1), 200);
@@ -765,13 +812,16 @@ export async function pullSync(
     .all<ConfigRow>();
 
   const rows = result.results ?? [];
-  const hasMore = rows.length > limit;
-  const page = hasMore ? rows.slice(0, limit) : rows;
-  const cursor = page.length > 0 ? page[page.length - 1]!.last_seq : since;
+  const page = rows.slice(0, limit);
 
   const changes: SyncChangeItem[] = [];
   for (const row of page) {
     const record = mapConfigRow(row);
+    if (includeValues && options?.budget) {
+      // The rest goes on the next page.
+      if (changes.length > 0 && !options.budget.fits(record.sizeBytes)) break;
+      options.budget.take(record.sizeBytes);
+    }
     const item: SyncChangeItem = { ...record };
 
     if (includeValues && !record.deleted) {
@@ -792,6 +842,9 @@ export async function pullSync(
 
     changes.push(item);
   }
+
+  const hasMore = changes.length < rows.length;
+  const cursor = changes.at(-1)?.seq ?? since;
 
   return {
     namespace,

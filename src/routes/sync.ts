@@ -5,9 +5,10 @@ import {
   assertValidNamespace,
   batchSyncSchema,
   parseOptionalInt,
+  validationDetails,
 } from '../lib/validation';
 import { assertPermission } from '../services/auth';
-import { getConfig, pullSync, putConfig } from '../services/storage';
+import { getConfig, pullSync, putConfig, ResponseBudget } from '../services/storage';
 import { AppError, Errors, type HonoAppEnv } from '../types';
 
 export const syncRoutes = new Hono<HonoAppEnv>();
@@ -25,6 +26,7 @@ syncRoutes.get('/:namespace', async (c) => {
     since,
     limit,
     includeValues,
+    budget: new ResponseBudget(c.env),
   });
 
   return c.json(result);
@@ -34,6 +36,8 @@ syncRoutes.get('/:namespace', async (c) => {
 syncRoutes.post('/:namespace/batch', async (c) => {
   const namespace = assertValidNamespace(c.req.param('namespace'));
   const principal = c.get('principal');
+  // Before the body is read. The write permission for "put" is checked below; it implies read.
+  assertPermission(principal, 'read', namespace);
 
   const body = await c.req.json().catch(() => {
     throw Errors.badRequest('Invalid JSON body');
@@ -41,23 +45,21 @@ syncRoutes.post('/:namespace/batch', async (c) => {
 
   const parsed = batchSyncSchema.safeParse(body);
   if (!parsed.success) {
-    throw Errors.badRequest('Validation failed', parsed.error.flatten());
+    throw Errors.badRequest('Validation failed', validationDetails(parsed.error));
   }
 
   const getKeys = parsed.data.get ?? [];
   const putItems = parsed.data.put ?? [];
 
-  if (getKeys.length > 0) {
-    assertPermission(principal, 'read', namespace);
-  }
   if (putItems.length > 0) {
     assertPermission(principal, 'write', namespace);
   }
 
+  const budget = new ResponseBudget(c.env);
   const getResults: Array<Record<string, unknown>> = [];
   for (const rawKey of getKeys) {
     const key = assertValidKey(rawKey);
-    const loaded = await getConfig(c.env, namespace, key, { includePayload: true });
+    const loaded = await getConfig(c.env, namespace, key, { includePayload: true, budget });
     if (!loaded) {
       getResults.push({ key, found: false });
       continue;

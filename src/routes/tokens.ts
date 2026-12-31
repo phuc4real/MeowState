@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { createTokenSchema } from '../lib/validation';
+import { createTokenSchema, validationDetails } from '../lib/validation';
 import {
   assertTokenAdmin,
   createScopedToken,
@@ -20,7 +20,7 @@ tokensRoutes.post('/', async (c) => {
 
   const parsed = createTokenSchema.safeParse(body);
   if (!parsed.success) {
-    throw Errors.badRequest('Validation failed', parsed.error.flatten());
+    throw Errors.badRequest('Validation failed', validationDetails(parsed.error));
   }
 
   const created = await createScopedToken(c.env, parsed.data);

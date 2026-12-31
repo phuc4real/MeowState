@@ -8,6 +8,7 @@ import {
   parseOptionalInt,
   putJsonEnvelopeSchema,
   rollbackSchema,
+  validationDetails,
 } from '../lib/validation';
 import { assertPermission } from '../services/auth';
 import {
@@ -172,7 +173,7 @@ configsRoutes.post('/:namespace/:path{.+}', async (c) => {
 
   const parsed = rollbackSchema.safeParse(body);
   if (!parsed.success) {
-    throw Errors.badRequest('Validation failed', parsed.error.flatten());
+    throw Errors.badRequest('Validation failed', validationDetails(parsed.error));
   }
 
   const record = await rollbackConfig(c.env, {
@@ -231,7 +232,7 @@ configsRoutes.put('/:namespace/:key{.+}', async (c) => {
   if (rawEncryptionMeta !== null) {
     const parsedMeta = encryptionMetaSchema.safeParse(rawEncryptionMeta);
     if (!parsedMeta.success) {
-      throw Errors.badRequest('Invalid X-Meow-Encryption-Meta header', parsedMeta.error.flatten());
+      throw Errors.badRequest('Invalid X-Meow-Encryption-Meta header', validationDetails(parsedMeta.error));
     }
     headerEncryptionMeta = parsedMeta.data;
   }
@@ -292,7 +293,7 @@ configsRoutes.put('/:namespace/:key{.+}', async (c) => {
   if (!envelope.success) {
     throw Errors.badRequest(
       'Invalid JSON envelope. Pass { "value": ... } or use ?raw=true for raw JSON.',
-      envelope.error.flatten(),
+      validationDetails(envelope.error),
     );
   }
 

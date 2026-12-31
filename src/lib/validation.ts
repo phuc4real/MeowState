@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { Errors } from '../types';
 
+const MAX_REPORTED_ISSUES = 20;
+
 const NAMESPACE_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const KEY_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$/;
 const NAMESPACE_PATTERN_REGEX = /^(\*|[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}(\/\*)?)$/;
@@ -23,18 +25,28 @@ export function assertValidKey(key: string): string {
   return key;
 }
 
+/** The error details of an answer. Bounded, so that a large bad request does not get a larger answer. */
+export function validationDetails(error: z.ZodError): unknown {
+  return z.flattenError(new z.ZodError(error.issues.slice(0, MAX_REPORTED_ISSUES)));
+}
+
+/** Checks the length first: z.array(item).max(n) checks every item of a list that is too long. */
+export function boundedArray<T extends z.ZodType>(item: T, min: number, max: number) {
+  return z.array(z.any()).min(min).max(max).pipe(z.array(item));
+}
+
 export const scopeSchema = z.enum(['read', 'write', 'admin']);
 
 export const createTokenSchema = z.object({
   name: z.string().trim().min(1).max(100),
-  scopes: z.array(scopeSchema).min(1),
-  namespaces: z
-    .array(
-      z.string().refine((v) => NAMESPACE_PATTERN_REGEX.test(v), {
-        message: 'Invalid namespace pattern (use "*", "my-ns", or "prefix/*")',
-      }),
-    )
-    .min(1),
+  scopes: boundedArray(scopeSchema, 1, 10),
+  namespaces: boundedArray(
+    z.string().refine((v) => NAMESPACE_PATTERN_REGEX.test(v), {
+      message: 'Invalid namespace pattern (use "*", "my-ns", or "prefix/*")',
+    }),
+    1,
+    100,
+  ),
   expiresInSeconds: z.number().int().positive().max(60 * 60 * 24 * 365 * 5).optional(),
 });
 
@@ -64,24 +76,23 @@ export const rollbackSchema = z.object({
 });
 
 export const batchSyncSchema = z.object({
-  get: z.array(z.string().min(1).max(256)).max(100).optional(),
-  put: z
-    .array(
-      z.object({
-        key: z.string().min(1).max(256),
-        format: z.enum(['json', 'binary']).default('json'),
-        value: z.unknown().optional(),
-        binaryBase64: z.string().optional(),
-        contentType: z.string().min(1).max(128).optional(),
-        encrypted: z.boolean().optional(),
-        encryptionMeta: encryptionMetaSchema.nullable().optional(),
-        metadata: z.record(z.string(), z.unknown()).nullable().optional(),
-        expectedVersion: z.number().int().nonnegative().optional(),
-        message: z.string().max(500).optional(),
-      }),
-    )
-    .max(50)
-    .optional(),
+  get: boundedArray(z.string().min(1).max(256), 0, 100).optional(),
+  put: boundedArray(
+    z.object({
+      key: z.string().min(1).max(256),
+      format: z.enum(['json', 'binary']).default('json'),
+      value: z.unknown().optional(),
+      binaryBase64: z.string().optional(),
+      contentType: z.string().min(1).max(128).optional(),
+      encrypted: z.boolean().optional(),
+      encryptionMeta: encryptionMetaSchema.nullable().optional(),
+      metadata: z.record(z.string(), z.unknown()).nullable().optional(),
+      expectedVersion: z.number().int().nonnegative().optional(),
+      message: z.string().max(500).optional(),
+    }),
+    0,
+    50,
+  ).optional(),
 });
 
 export function parseJsonHeader<T>(raw: string | undefined, headerName: string): T | null {

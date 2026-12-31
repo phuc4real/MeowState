@@ -4,8 +4,10 @@ import { decodeBase64, encodeBase64 } from '../lib/crypto';
 import {
   assertValidKey,
   assertValidNamespace,
+  boundedArray,
   createTokenSchema,
   encryptionMetaSchema,
+  validationDetails,
 } from '../lib/validation';
 import {
   assertPermission,
@@ -21,6 +23,7 @@ import {
   listVersions,
   pullSync,
   putConfig,
+  ResponseBudget,
   rollbackConfig,
 } from '../services/storage';
 import { AppBindings, AppError, AuthPrincipal, Errors, type HonoAppEnv } from '../types';
@@ -110,7 +113,7 @@ const rpcSyncPullSchema = z.object({
 
 const rpcSyncBatchGetSchema = z.object({
   namespace: z.string(),
-  keys: z.array(z.string().min(1).max(256)).max(100),
+  keys: boundedArray(z.string().min(1).max(256), 0, 100),
 });
 
 const rpcTokenRevokeSchema = z.object({
@@ -120,7 +123,7 @@ const rpcTokenRevokeSchema = z.object({
 function parseParams<T>(schema: z.ZodType<T>, params: unknown): T {
   const result = schema.safeParse(params ?? {});
   if (!result.success) {
-    throw Errors.badRequest('Invalid params', result.error.flatten());
+    throw Errors.badRequest('Invalid params', validationDetails(result.error));
   }
   return result.data;
 }
@@ -130,6 +133,7 @@ async function dispatchMethod(
   params: unknown,
   env: AppBindings,
   principal: AuthPrincipal,
+  budget: ResponseBudget,
 ): Promise<unknown> {
   switch (method) {
     case 'config.get': {
@@ -141,6 +145,7 @@ async function dispatchMethod(
       const loaded = await getConfig(env, namespace, key, {
         version: p.version,
         includePayload: true,
+        budget,
       });
       if (!loaded) {
         throw Errors.notFound(`Config '${namespace}/${key}' not found`);
@@ -248,6 +253,7 @@ async function dispatchMethod(
         since: p.since,
         includeValues: p.includeValues,
         limit: p.limit,
+        budget,
       });
     }
 
@@ -259,7 +265,7 @@ async function dispatchMethod(
       const items: Array<Record<string, unknown>> = [];
       for (const rawKey of p.keys) {
         const key = assertValidKey(rawKey);
-        const loaded = await getConfig(env, namespace, key, { includePayload: true });
+        const loaded = await getConfig(env, namespace, key, { includePayload: true, budget });
         if (!loaded) {
           items.push({ key, found: false });
           continue;
@@ -306,6 +312,7 @@ async function handleSingleRpc(
   raw: unknown,
   env: AppBindings,
   principal: AuthPrincipal,
+  budget: ResponseBudget,
 ): Promise<JsonRpcResponse | null> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return {
@@ -328,7 +335,7 @@ async function handleSingleRpc(
   }
 
   try {
-    const result = await dispatchMethod(req.method, req.params, env, principal);
+    const result = await dispatchMethod(req.method, req.params, env, principal, budget);
     // JSON-RPC 2.0 notification (no "id" member) receives no response
     if (!hasId) return null;
     return {
@@ -362,6 +369,8 @@ async function handleSingleRpc(
 
 rpcRoutes.post('/', async (c) => {
   const principal = c.get('principal');
+  // One for the whole batch: its answers are sent together.
+  const budget = new ResponseBudget(c.env);
 
   let payload: unknown;
   try {
@@ -401,7 +410,7 @@ rpcRoutes.post('/', async (c) => {
 
     const responses: JsonRpcResponse[] = [];
     for (const item of payload) {
-      const res = await handleSingleRpc(item, c.env, principal);
+      const res = await handleSingleRpc(item, c.env, principal, budget);
       if (res !== null) {
         responses.push(res);
       }
@@ -413,7 +422,7 @@ rpcRoutes.post('/', async (c) => {
     return c.json(responses, 200);
   }
 
-  const response = await handleSingleRpc(payload, c.env, principal);
+  const response = await handleSingleRpc(payload, c.env, principal, budget);
   if (response === null) {
     return c.body(null, 204);
   }

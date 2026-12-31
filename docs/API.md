@@ -19,7 +19,10 @@ All `/v1/*` and `/rpc` endpoints require one of:
 - **Key**: `1–256` chars, regex `^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,255}$` (no `..`, no `//`, no trailing `/`). Supports nested paths like `services/api/config.json`.
 - **Limits** (configurable in `wrangler.jsonc`):
   - `INLINE_THRESHOLD_BYTES`: `65536` (64 KB — JSON above this spills to R2 automatically).
-  - `MAX_PAYLOAD_BYTES`: `10485760` (10 MB).
+  - `MAX_PAYLOAD_BYTES`: `10485760` (10 MB). A whole request, such as a batch, can be a third larger plus 1 MB (about 14 MB).
+- **Fixed limits**:
+  - `metadata` and `encryptionMeta`: 16 KB each.
+  - Values in one JSON response: 16 MB together, or `MAX_PAYLOAD_BYTES` if that is more. Delta sync puts the rest on the next page (`hasMore: true`); batch reads answer `413`. A binary `GET` is streamed and has no such limit.
 
 ---
 
@@ -53,7 +56,7 @@ All `/v1/*` and `/rpc` endpoints require one of:
 
 ### Configs (`read` / `write` on `:namespace`)
 - `GET /v1/configs/:namespace`
-  - Query: `?prefix=&includeDeleted=true&limit=100&cursor=`
+  - Query: `?prefix=&includeDeleted=true&limit=100&cursor=` (`prefix` is case-sensitive)
   - Returns `{ namespace, items: ConfigRecord[], nextCursor: string | null }`.
 - `GET /v1/configs/:namespace/:key`
   - Query: `?raw=true` (returns raw JSON value instead of envelope).
@@ -147,5 +150,5 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | `404` | `METHOD_NOT_FOUND` | `-32601` | Unknown JSON-RPC method |
 | `409` | `VERSION_CONFLICT` | `-32009` | `expectedVersion` mismatch or concurrent write race |
 | `412` | `PRECONDITION_FAILED` | `-32009` | `If-Match` ETag mismatch |
-| `413` | `PAYLOAD_TOO_LARGE` | `-32013` | Payload exceeds `MAX_PAYLOAD_BYTES` |
+| `413` | `PAYLOAD_TOO_LARGE` | `-32013` | Payload, request, metadata, or the values of a batch read exceed their [limit](#naming--validation-rules) |
 | `500` | `INTERNAL_ERROR` | `-32603` | Unexpected server error |
