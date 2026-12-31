@@ -1,5 +1,6 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { checkNamespaceBlobs, type BlobCheckReport } from '../src/services/check';
 import { deleteConfig, getConfig, putConfig, rollbackConfig } from '../src/services/storage';
 import type { AppBindings } from '../src/types';
 
@@ -408,6 +409,109 @@ describe('MeowState Serverless Config Sync', () => {
       // Without values nothing is read from R2, so nothing is claimed about it
       const [metadataOnly] = await pull('since=0');
       expect(metadataOnly).not.toHaveProperty('valueMissing');
+    });
+
+    it('reports missing, damaged and orphaned blobs per namespace', async () => {
+      const check = async () => {
+        const res = await SELF.fetch('http://localhost/v1/check/check-ns', {
+          headers: authHeaders(),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as BlobCheckReport;
+      };
+
+      await put('check-ns', 'old.bin', 'v1');
+      await put('check-ns', 'old.bin', 'v2');
+      await put('check-ns', 'damaged.bin', 'full content');
+      await put('check-ns', 'shared.bin', 'v1');
+      // Rollback reuses the v1 blob, so two versions refer to one object
+      await rollbackConfig(env, {
+        namespace: 'check-ns',
+        key: 'shared.bin',
+        targetVersion: 1,
+        actorId: 'test',
+      });
+      // A namespace that only shares the name prefix must not leak into the report
+      await put('check-ns-2', 'other.bin', 'other');
+
+      expect(await check()).toMatchObject({
+        ok: true,
+        checkedVersions: 5,
+        storedBlobs: 4,
+        missing: { count: 0 },
+        sizeMismatch: { count: 0 },
+        orphaned: { count: 0 },
+      });
+
+      // An orphan alone is harmless
+      await env.BUCKET.put('blobs/check-ns/orphan', 'abc');
+      expect(await check()).toMatchObject({
+        ok: true,
+        orphaned: { count: 1, totalBytes: 3, items: [{ r2Key: 'blobs/check-ns/orphan' }] },
+      });
+
+      await env.BUCKET.delete(await blobKeyOf('check-ns', 'old.bin', 1));
+      await env.BUCKET.delete(await blobKeyOf('check-ns', 'shared.bin', 1));
+      await env.BUCKET.put(await blobKeyOf('check-ns', 'damaged.bin'), 'cut');
+
+      const broken = await check();
+      expect(broken.ok).toBe(false);
+      expect(broken.missing.count).toBe(3);
+      expect(broken.missing.items).toMatchObject([
+        { key: 'old.bin', version: 1, current: false },
+        { key: 'shared.bin', version: 1, current: false },
+        { key: 'shared.bin', version: 2, current: true },
+      ]);
+      expect(broken.sizeMismatch).toMatchObject({
+        count: 1,
+        items: [{ key: 'damaged.bin', current: true, expectedBytes: 12, actualBytes: 3 }],
+      });
+    });
+
+    it('follows every page of the R2 listing', async () => {
+      for (const key of ['a.bin', 'b.bin', 'c.bin']) await put('pages-ns', key, key);
+      const bucket = {
+        list: (options: R2ListOptions) => env.BUCKET.list({ ...options, limit: 1 }),
+      };
+
+      const report = await checkNamespaceBlobs(
+        { ...env, BUCKET: bucket as unknown as R2Bucket },
+        'pages-ns',
+      );
+      expect(report).toMatchObject({ ok: true, checkedVersions: 3, storedBlobs: 3 });
+    });
+
+    it('requires admin on the namespace, over both REST and RPC', async () => {
+      const tokenFor = async (scope: string, namespace: string) => {
+        const res = await SELF.fetch('http://localhost/v1/tokens', {
+          method: 'POST',
+          headers: authHeaders(MASTER_KEY, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ name: 'check', scopes: [scope], namespaces: [namespace] }),
+        });
+        return ((await res.json()) as { token: string }).token;
+      };
+      const call = async (token: string) => {
+        const rest = await SELF.fetch('http://localhost/v1/check/acl-ns', {
+          headers: authHeaders(token),
+        });
+        await rest.text();
+        const rpc = await SELF.fetch('http://localhost/rpc', {
+          method: 'POST',
+          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'storage.check',
+            params: { namespace: 'acl-ns' },
+          }),
+        });
+        const body = (await rpc.json()) as { result?: BlobCheckReport; error?: { code: number } };
+        return [rest.status, body.error?.code ?? body.result?.ok];
+      };
+
+      expect(await call(await tokenFor('write', 'acl-ns'))).toEqual([403, -32003]);
+      expect(await call(await tokenFor('admin', 'other-ns'))).toEqual([403, -32003]);
+      expect(await call(await tokenFor('admin', 'acl-ns'))).toEqual([200, true]);
     });
   });
 

@@ -13,6 +13,7 @@ import {
   listScopedTokens,
   revokeScopedToken,
 } from '../services/auth';
+import { checkNamespaceBlobs } from '../services/check';
 import {
   deleteConfig,
   getConfig,
@@ -110,6 +111,10 @@ const rpcSyncPullSchema = z.object({
 const rpcSyncBatchGetSchema = z.object({
   namespace: z.string(),
   keys: z.array(z.string().min(1).max(256)).max(100),
+});
+
+const rpcStorageCheckSchema = z.object({
+  namespace: z.string(),
 });
 
 const rpcTokenRevokeSchema = z.object({
@@ -271,6 +276,14 @@ async function dispatchMethod(
         }
       }
       return { namespace, items };
+    }
+
+    case 'storage.check': {
+      const p = parseParams(rpcStorageCheckSchema, params);
+      const namespace = assertValidNamespace(p.namespace);
+      assertPermission(principal, 'admin', namespace);
+
+      return checkNamespaceBlobs(env, namespace);
     }
 
     case 'token.create': {

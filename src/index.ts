@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { requireAuth } from './middleware/auth';
+import { checkRoutes } from './routes/check';
 import { configsRoutes } from './routes/configs';
 import { rpcRoutes } from './routes/rpc';
 import { syncRoutes } from './routes/sync';
@@ -80,6 +81,7 @@ app.use('/rpc', requireAuth);
 app.route('/v1/tokens', tokensRoutes);
 app.route('/v1/configs', configsRoutes);
 app.route('/v1/sync', syncRoutes);
+app.route('/v1/check', checkRoutes);
 app.route('/rpc', rpcRoutes);
 
 // 404 fallback
