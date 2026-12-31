@@ -1,7 +1,15 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { putConfig } from '../src/services/storage';
+import type { AppBindings } from '../src/types';
 
 const MASTER_KEY = 'test-master-secret-key';
+
+/** Bindings whose D1 `batch` is replaced, to simulate failures around the commit. */
+function envWithBatch(batch: (statements: D1PreparedStatement[]) => Promise<never>): AppBindings {
+  const db = { prepare: (sql: string) => env.DB.prepare(sql), batch };
+  return { ...env, DB: db as unknown as D1Database };
+}
 
 function authHeaders(token = MASTER_KEY, extra: Record<string, string> = {}): HeadersInit {
   return {
@@ -227,6 +235,57 @@ describe('MeowState Serverless Config Sync', () => {
 
       const received = new Uint8Array(await getRes.arrayBuffer());
       expect(Array.from(received)).toEqual(Array.from(binaryBytes));
+    });
+  });
+
+  describe('R2 blob cleanup when a write fails', () => {
+    const write = (key: string, text: string) => ({
+      namespace: 'blob-safety',
+      key,
+      format: 'binary' as const,
+      binaryBytes: new TextEncoder().encode(text),
+      actorId: 'test',
+    });
+
+    it('keeps the blob when D1 commits but its response is lost', async () => {
+      const lostResponse = envWithBatch(async (statements) => {
+        await env.DB.batch(statements);
+        throw new Error('D1_ERROR: Network connection lost.');
+      });
+
+      await expect(putConfig(lostResponse, write('lost.bin', 'committed'))).rejects.toThrow(
+        'Network connection lost',
+      );
+
+      const res = await SELF.fetch('http://localhost/v1/configs/blob-safety/lost.bin', {
+        headers: authHeaders(),
+      });
+      const body = await res.text();
+      expect(res.status).toBe(200);
+      expect(body).toBe('committed');
+    });
+
+    it('returns a conflict and removes only the losing blob on a version race', async () => {
+      const losesRace = envWithBatch(async (statements) => {
+        await putConfig(env, write('race.bin', 'winner'));
+        await env.DB.batch(statements);
+        throw new Error('expected the losing batch to be rejected');
+      });
+
+      await expect(putConfig(losesRace, write('race.bin', 'loser'))).rejects.toMatchObject({
+        status: 409,
+        code: 'VERSION_CONFLICT',
+      });
+
+      const blobs = await env.BUCKET.list({ prefix: 'blobs/blob-safety/' });
+      expect(blobs.objects.length).toBe(1);
+
+      const res = await SELF.fetch('http://localhost/v1/configs/blob-safety/race.bin', {
+        headers: authHeaders(),
+      });
+      const body = await res.text();
+      expect(res.status).toBe(200);
+      expect(body).toBe('winner');
     });
   });
 
