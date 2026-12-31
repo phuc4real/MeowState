@@ -254,3 +254,23 @@ curl -X POST "$MEOWSTATE_URL/rpc" \
 ```
 
 To wire MeowState directly into **Claude Code, Cursor, Codex, Antigravity, or Gemini CLI**, copy the prompt template from [AGENT_PROMPT.md](./AGENT_PROMPT.md).
+
+---
+
+## 7. Admin Page
+
+Open the address of your Worker in a browser (local dev: `http://localhost:8787`) and log in with `ADMIN_MASTER_KEY`. There you can:
+
+- browse namespaces and keys, also deleted ones;
+- create, edit, download and delete configs;
+- see the versions of a config and restore one;
+- create and revoke tokens, and see when each was last used.
+
+Good to know:
+
+- **The key stays in the browser tab.** Closing the tab or **Log out** forgets it. Log in only on a computer you trust, because the key gives full access. An `admin` token for all namespaces (`*`) works too, and you can revoke that one.
+- **Encrypted values cannot be read or edited**, because the server does not have the key.
+- **Do not restore files of the `meowstate` CLI here** when they are encrypted: the CLI refuses the result. Use `meowstate restore` (see [CLI.md](./CLI.md)).
+- Files other than JSON can be downloaded and deleted, but not uploaded.
+
+The page is plain HTML, CSS and JavaScript in `public/`, without a build step. It uses the same API as every client.

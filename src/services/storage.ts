@@ -629,6 +629,29 @@ export async function listConfigs(
   };
 }
 
+export interface NamespaceSummary {
+  namespace: string;
+  configs: number;
+  deleted: number;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+/** Namespaces exist through their configs. Sizes count the latest versions only. */
+export async function listNamespaces(env: AppBindings): Promise<NamespaceSummary[]> {
+  const result = await env.DB.prepare(
+    `SELECT namespace,
+            SUM(deleted = 0) AS configs,
+            SUM(deleted = 1) AS deleted,
+            SUM(size_bytes) AS sizeBytes,
+            MAX(updated_at) AS updatedAt
+     FROM configs
+     GROUP BY namespace
+     ORDER BY namespace`,
+  ).all<NamespaceSummary>();
+  return result.results ?? [];
+}
+
 export async function listVersions(
   env: AppBindings,
   namespace: string,

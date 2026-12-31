@@ -186,6 +186,7 @@ curl -X POST http://localhost:8787/rpc \
 
 ## Documentation & Coding Agent Prompt
 
+- [Admin page](./docs/USAGE_GUIDE.md#7-admin-page) — manage configs, versions and tokens in the browser, at the address of your Worker.
 - [docs/CLI.md](./docs/CLI.md) — `meowstate`, a command-line tool that backs up and syncs any folder, encrypted on your machine.
 - [docs/USAGE_GUIDE.md](./docs/USAGE_GUIDE.md) — Step-by-step guide covering `ADMIN_MASTER_KEY`, scoped token lifecycle, JSON/Binary syncing, client-side E2EE, and delta sync workflows.
 - [docs/API.md](./docs/API.md) — Complete reference for REST endpoints, binary streaming, headers, E2EE conventions, delta sync, JSON-RPC 2.0, and error codes.

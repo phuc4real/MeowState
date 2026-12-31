@@ -3,6 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { limitRate, requireAuth } from './middleware/auth';
 import { configsRoutes } from './routes/configs';
+import { namespacesRoutes } from './routes/namespaces';
 import { rpcRoutes } from './routes/rpc';
 import { syncRoutes } from './routes/sync';
 import { tokensRoutes } from './routes/tokens';
@@ -92,6 +93,7 @@ app.use('/v1/*', limitBody);
 app.use('/rpc', limitBody);
 
 app.route('/v1/tokens', tokensRoutes);
+app.route('/v1/namespaces', namespacesRoutes);
 app.route('/v1/configs', configsRoutes);
 app.route('/v1/sync', syncRoutes);
 app.route('/rpc', rpcRoutes);

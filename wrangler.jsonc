@@ -6,6 +6,10 @@
 	"compatibility_flags": [
 		"nodejs_compat"
 	],
+	// The admin page. A request that matches no file here goes to the Worker.
+	"assets": {
+		"directory": "./public"
+	},
 	"observability": {
 		"enabled": true,
 		"head_sampling_rate": 1

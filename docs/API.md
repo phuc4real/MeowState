@@ -54,6 +54,9 @@ All `/v1/*` and `/rpc` endpoints require one of:
 - `GET /v1/tokens` — Returns `{ tokens: TokenSummary[] }`.
 - `DELETE /v1/tokens/:id` — Revokes token immediately. Returns `{ id, revoked: true }`.
 
+### Namespaces (`read`)
+- `GET /v1/namespaces` — The namespaces that the token can read: `{ namespaces: { namespace, configs, deleted, sizeBytes, updatedAt }[] }`. Sizes count the latest versions.
+
 ### Configs (`read` / `write` on `:namespace`)
 - `GET /v1/configs/:namespace`
   - Query: `?prefix=&includeDeleted=true&limit=100&cursor=` (`prefix` is case-sensitive)
@@ -125,6 +128,7 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 
 | Method | Scope | Params |
 |---|---|---|
+| `namespace.list` | `read` | `{}` |
 | `config.get` | `read` | `{ namespace, key, version? }` (binary returned as `binaryBase64`) |
 | `config.set` | `write` | `{ namespace, key, format?, value?, binaryBase64?, contentType?, encrypted?, encryptionMeta?, metadata?, expectedVersion?, message? }` |
 | `config.delete` | `write` | `{ namespace, key, expectedVersion?, message? }` |

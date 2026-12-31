@@ -12,6 +12,7 @@ import {
 import {
   assertPermission,
   assertTokenAdmin,
+  canAccessNamespace,
   createScopedToken,
   listScopedTokens,
   revokeScopedToken,
@@ -20,6 +21,7 @@ import {
   deleteConfig,
   getConfig,
   listConfigs,
+  listNamespaces,
   listVersions,
   pullSync,
   putConfig,
@@ -136,6 +138,12 @@ async function dispatchMethod(
   budget: ResponseBudget,
 ): Promise<unknown> {
   switch (method) {
+    case 'namespace.list': {
+      assertPermission(principal, 'read');
+      const namespaces = await listNamespaces(env);
+      return { namespaces: namespaces.filter((item) => canAccessNamespace(principal, item.namespace)) };
+    }
+
     case 'config.get': {
       const p = parseParams(rpcGetSchema, params);
       const namespace = assertValidNamespace(p.namespace);

@@ -343,6 +343,42 @@ describe('MeowState Serverless Config Sync', () => {
     });
   });
 
+  describe('Admin page', () => {
+    it('is served with a strict content security policy', async () => {
+      const res = await SELF.fetch('http://localhost/');
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('<title>MeowState</title>');
+      const policy = res.headers.get('Content-Security-Policy') ?? '';
+      expect(policy).toContain("default-src 'none'");
+      expect(policy).toContain("frame-ancestors 'none'");
+      expect(policy).not.toContain('unsafe');
+    });
+
+    it('lists only the namespaces that a token can read', async () => {
+      const post = (path: string, body: unknown, token = MASTER_KEY) =>
+        SELF.fetch(`http://localhost${path}`, {
+          method: 'POST',
+          headers: authHeaders(token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+        });
+      await post('/v1/sync/list-a/batch', { put: [{ key: 'one', value: 1 }, { key: 'two', value: 22 }] });
+      await post('/v1/sync/list-b/batch', { put: [{ key: 'one', value: 1 }] });
+      await SELF.fetch('http://localhost/v1/configs/list-a/one', { method: 'DELETE', headers: authHeaders() });
+      const created = await post('/v1/tokens', { name: 'a', scopes: ['read'], namespaces: ['list-a'] });
+      const { token } = (await created.json()) as { token: string };
+
+      const get = async (bearer: string) => {
+        const res = await SELF.fetch('http://localhost/v1/namespaces', { headers: authHeaders(bearer) });
+        return ((await res.json()) as { namespaces: Array<{ namespace: string }> }).namespaces;
+      };
+      expect(await get(token)).toMatchObject([{ namespace: 'list-a', configs: 1, deleted: 1, sizeBytes: 2 }]);
+      expect((await get(MASTER_KEY)).map((item) => item.namespace)).toEqual(expect.arrayContaining(['list-a', 'list-b']));
+
+      const rpc = await post('/rpc', { jsonrpc: '2.0', id: 1, method: 'namespace.list' }, token);
+      expect(((await rpc.json()) as { result: { namespaces: unknown[] } }).result.namespaces).toHaveLength(1);
+    });
+  });
+
   describe('Limits', () => {
     const MB = 1024 * 1024;
     const json = { 'Content-Type': 'application/json' };
