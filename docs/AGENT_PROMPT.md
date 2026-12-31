@@ -47,6 +47,7 @@ Available methods:
 2. **Write config (with optimistic lock)**:
    `{ "jsonrpc": "2.0", "id": 2, "method": "config.set", "params": { "namespace": "<ns>", "key": "<key>", "value": { ... }, "expectedVersion": 1, "message": "update model config" } }`
    - For new keys, pass `"expectedVersion": 0`.
+   - When pushing a file that may not have changed, pass `"skipIfUnchanged": true`. If `result.unchanged === true`, no new version was created.
    - For binary payloads, pass `"format": "binary"` and `"binaryBase64": "<base64>"`.
    - For E2EE payloads, also pass `"encrypted": true` and `"encryptionMeta": { "alg": "AES-256-GCM", "iv": "...", "keyId": "..." }`.
 3. **List keys in namespace**:

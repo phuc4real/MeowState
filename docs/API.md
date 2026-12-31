@@ -70,7 +70,8 @@ All `/v1/*` and `/rpc` endpoints require one of:
       "encryptionMeta": null,
       "metadata": { "env": "prod" },
       "expectedVersion": 1,
-      "message": "update timeout"
+      "message": "update timeout",
+      "skipIfUnchanged": false
     }
     ```
   - **Raw JSON** (`Content-Type: application/json` + `?raw=true`): Body is stored directly as `value`; pass metadata via `X-Meow-*` headers.
@@ -82,7 +83,12 @@ All `/v1/*` and `/rpc` endpoints require one of:
     - `X-Meow-Encryption-Meta: <JSON>` (must include `alg`)
     - `X-Meow-Metadata: <JSON>`
     - `X-Meow-Message: <string>`
+    - `X-Meow-Skip-If-Unchanged: true|false`
   - Returns `201` (v1) or `200` (v2+) with `ConfigRecord`.
+  - **Skip unchanged writes** (`skipIfUnchanged`, off by default): if the value, format, content type, `encrypted`, `encryptionMeta` and `metadata` all match the current version, no version is created. The response is `200` with the current `ConfigRecord` plus `unchanged: true`, and `message` is not stored.
+    - Version checks (`expectedVersion`, `If-Match`) still run first.
+    - A deleted key, or one whose R2 object is missing or has the wrong size, is always written.
+    - JSON is compared as serialized, so a different key order counts as a change. E2EE payloads encrypted with a fresh IV always differ.
 - `DELETE /v1/configs/:namespace/:key`
   - Soft-deletes by writing a tombstone version (`deleted: true`).
   - Supports `If-Match`, `X-Meow-Expected-Version`, `X-Meow-Message`.
@@ -113,7 +119,7 @@ All `/v1/*` and `/rpc` endpoints require one of:
       ]
     }
     ```
-  - Returns `{ namespace, get: [...], put: [...] }` (per-item errors in `put` do not abort the rest of the batch).
+  - Returns `{ namespace, get: [...], put: [...] }` (per-item errors in `put` do not abort the rest of the batch). `put` items also accept `skipIfUnchanged`.
 
 ### Storage Check (`admin` on `:namespace`)
 - `GET /v1/check/:namespace`
@@ -143,7 +149,7 @@ Supports single object requests and batch array requests (up to 50 items). Reque
 | Method | Scope | Params |
 |---|---|---|
 | `config.get` | `read` | `{ namespace, key, version? }` (binary returned as `binaryBase64`) |
-| `config.set` | `write` | `{ namespace, key, format?, value?, binaryBase64?, contentType?, encrypted?, encryptionMeta?, metadata?, expectedVersion?, message? }` |
+| `config.set` | `write` | `{ namespace, key, format?, value?, binaryBase64?, contentType?, encrypted?, encryptionMeta?, metadata?, expectedVersion?, message?, skipIfUnchanged? }` |
 | `config.delete` | `write` | `{ namespace, key, expectedVersion?, message? }` |
 | `config.list` | `read` | `{ namespace, prefix?, includeDeleted?, limit?, cursor? }` |
 | `config.versions` | `read` | `{ namespace, key, limit? }` |

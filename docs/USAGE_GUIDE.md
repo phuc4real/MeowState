@@ -235,6 +235,20 @@ Response:
 
 On the next sync, pass `since=14`. Only keys modified or deleted after sequence `14` are returned. If `hasMore` is `true`, loop until `hasMore` is `false`.
 
+### Pushing files that may not have changed
+
+Add `X-Meow-Skip-If-Unchanged: true` (or `"skipIfUnchanged": true` in a JSON body) when a machine pushes the same files again and again. If nothing changed, no version is created and the other machines have nothing to pull:
+
+```bash
+curl -X PUT "$MEOWSTATE_URL/v1/configs/dotfiles/shell/aliases.json?raw=true" \
+  -H "Authorization: Bearer $MEOWSTATE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-Meow-Skip-If-Unchanged: true" \
+  --data-binary @./aliases.json
+```
+
+This does not help with E2EE payloads: a fresh IV makes the ciphertext different every time.
+
 ### When a change has `valueMissing: true`
 
 The server still knows the key but its stored value is gone. Keep your local copy; this is not a delete. To repair the key, write it again from a machine that still has it, or roll back to a version that is intact. Either one creates a new version, so every machine receives it on its next sync.
