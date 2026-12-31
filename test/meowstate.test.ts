@@ -362,6 +362,31 @@ describe('MeowState Serverless Config Sync', () => {
     });
   });
 
+  describe('Missing and damaged blobs', () => {
+    const put = (namespace: string, key: string, text: string) =>
+      putConfig(env, {
+        namespace,
+        key,
+        format: 'binary',
+        binaryBytes: new TextEncoder().encode(text),
+        actorId: 'test',
+      });
+    const blobKeyOf = async (namespace: string, key: string, version = 1) => {
+      const row = await env.DB.prepare(
+        'SELECT r2_key FROM config_versions WHERE namespace = ? AND key = ? AND version = ?',
+      )
+        .bind(namespace, key, version)
+        .first<{ r2_key: string }>();
+      return row!.r2_key;
+    };
+
+    it('has R2 verify the SHA-256 of an upload', async () => {
+      const record = await put('hash-ns', 'a.bin', 'payload');
+      const object = await env.BUCKET.head(await blobKeyOf('hash-ns', 'a.bin'));
+      expect(object?.checksums.toJSON().sha256).toBe(record.checksum);
+    });
+  });
+
   describe('JSON-RPC 2.0 Endpoint', () => {
     it('handles single calls, batch calls, binary base64, and standard JSON-RPC errors', async () => {
       // Batch set (JSON + Binary) and get

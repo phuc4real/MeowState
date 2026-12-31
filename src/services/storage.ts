@@ -223,6 +223,8 @@ export async function putConfig(env: AppBindings, input: PutConfigInput): Promis
     const keyHash = await sha256Hex(input.key);
     r2Key = `blobs/${input.namespace}/${keyHash}/v${nextVersion}-${crypto.randomUUID()}`;
     await env.BUCKET.put(r2Key, rawBytes, {
+      // R2 rejects the upload if the bytes it received do not match
+      sha256: checksum,
       httpMetadata: {
         contentType,
       },
