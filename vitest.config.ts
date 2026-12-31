@@ -9,6 +9,8 @@ const migrationSql = fs.readFileSync(
 
 export default defineWorkersConfig({
   test: {
+    // cli/ has its own tests, which run in Node.js
+    include: ['test/**/*.test.ts'],
     poolOptions: {
       workers: {
         wrangler: { configPath: './wrangler.jsonc' },

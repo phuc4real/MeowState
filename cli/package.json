@@ -1,0 +1,26 @@
+{
+  "name": "meowstate-cli",
+  "version": "0.1.0",
+  "description": "Back up and sync a folder with a MeowState server, encrypted on this machine.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "meowstate": "dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.8.0"
+  }
+}
